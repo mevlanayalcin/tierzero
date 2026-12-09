@@ -34,24 +34,25 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - name: Bootstrap Amplify Gen 3 auth & role shim + apply migrations + verify RLS
+      - name: Apply Amplify Gen 3 migrations & assert PG 17 RLS + JSON_TABLE + pgcrypto invariants
         env:
           PGPASSWORD: ci_password
         run: |
-          psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 << "SQL"
+          psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 << 'SQL'
           create schema if not exists extensions;
           create schema if not exists auth;
+          alter database tierzero_ci set search_path to public, extensions;
           create role anon nologin;
           create role authenticated nologin;
           create table auth."user" (id text primary key, email text, name text);
           create or replace function auth.uid() returns text language sql stable as $$
-            select nullif(current_setting(request.jwt.claim.sub, true), )
+            select nullif(current_setting('request.jwt.claim.sub', true), '')
           $$;
           grant usage on schema public, extensions, auth to anon, authenticated;
           grant execute on function auth.uid() to anon, authenticated;
@@ -62,8 +63,8 @@ jobs:
             psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 -f "$f"
           done
 
-          psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 << "SQL"
-          -- Assert 100% of public tables have RLS enabled
+          psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 << 'SQL'
+          -- 1. Assert 100% of public tables have RLS enabled
           do $$
           declare
             v_unprotected int;
@@ -72,10 +73,85 @@ jobs:
             select count(*) filter (where not relrowsecurity), count(*)
             into v_unprotected, v_total
             from pg_class
-            where relnamespace = public::regnamespace and relkind = r;
+            where relnamespace = 'public'::regnamespace and relkind = 'r';
             if v_total < 9 or v_unprotected > 0 then
-              raise exception RLS invariant failed: total=%, unprotected=%, v_total, v_unprotected;
+              raise exception 'RLS invariant failed: total=%, unprotected=%', v_total, v_unprotected;
             end if;
-            raise notice RLS_ALL_TABLES_PASS: %/% tables protected, v_total, v_total;
+            raise notice 'RLS_ALL_TABLES_PASS: %/% tables protected', v_total, v_total;
           end $$;
+
+          -- 2. Seed minimal multi-tier test fixtures and verify PG17 JSON_TABLE + hash chain + RLS isolation
+          insert into auth."user" (id, email, name) values
+            ('u_oem', 'oem@test.example', 'OEM'),
+            ('u_t2a', 't2a@test.example', 'T2A'),
+            ('u_t2b', 't2b@test.example', 'T2B');
+          insert into public.organizations (slug, name, tier_level, tier_label, country_code, is_public_issuer) values
+            ('oem', 'OEM Corp', 0, 'OEM', 'DE', true),
+            ('t2a', 'Cell A', 2, 'T2', 'EE', false),
+            ('t2b', 'Cell B Rival', 2, 'T2', 'DE', false);
+          insert into public.org_memberships (org_id, user_id, role_code, display_title) values
+            (1, 'u_oem', 'admin', 'OEM'),
+            (2, 'u_t2a', 'compliance', 'T2A'),
+            (3, 'u_t2b', 'compliance', 'T2B');
+          insert into public.product_passports (passport_code, product_name, product_category, gtin, batch_lot, issuer_org_id, battery_capacity_kwh, chemistry_spec, eu_dpp_deadline, cra_category, public_summary, is_published)
+          values ('CI-DPP-1', 'CI EV Pack', 'EV_BATTERY', '0001', 'LOT1', 1, 80.0, 'NMC', '2027-02-18', 'Class I', 'CI test', true);
+          insert into public.bom_nodes (passport_id, parent_node_id, ltree_path, tier_depth, component_code, component_name, component_kind, supplier_org_id, buyer_org_id, quantity_per_unit, is_public_component) values
+            (1, null, 'p0', 0, 'PACK0', 'Pack', 'PACK', 1, null, 1, true),
+            (1, 1, 'p0.c2a', 2, 'CELLA', 'Cell A', 'CELL', 2, 1, 10, false),
+            (1, 1, 'p0.c2b', 2, 'CELLB', 'Cell B', 'CELL', 3, 1, 10, false);
+          insert into public.supplier_trade_secrets (bom_node_id, supplier_org_id, unit_cost_eur, internal_margin_pct, upstream_sub_supplier_name, proprietary_spec, contract_ref) values
+            (2, 2, 20.0, 15.0, 'Secret Mine A', 'Formula A', 'REF-A'),
+            (3, 3, 25.0, 22.0, 'Secret Mine B', 'Formula B', 'REF-B');
+
+          -- 3. Execute native PG17 JSON_TABLE SBOM ingestion as T2A and verify hash chain & cross-rival isolation
+          begin;
+            set local role authenticated;
+            select set_config('request.jwt.claim.sub', 'u_t2a', true);
+            do $$
+            declare
+              v_sec_cnt int;
+              v_res jsonb;
+            begin
+              select count(*) into v_sec_cnt from public.supplier_trade_secrets;
+              if v_sec_cnt <> 1 then
+                raise exception 'Horizontal RLS leak: T2A saw % secret rows (expected 1)', v_sec_cnt;
+              end if;
+              v_res := public.ingest_cyclonedx_sbom(
+                2,
+                '{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"bom-ref":"p1","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1","licenses":[{"license":{"id":"Apache-2.0"}}]}]}'::jsonb,
+                'ci/test.cdx.json'
+              );
+              if (v_res->>'components_ingested')::int <> 1 then
+                raise exception 'PG17 JSON_TABLE failed: %', v_res;
+              end if;
+            end $$;
+          commit;
+
+          -- 4. Verify OEM sees 0 trade secrets and anon probe works cleanly
+          begin;
+            set local role authenticated;
+            select set_config('request.jwt.claim.sub', 'u_oem', true);
+            do $$
+            declare v_cnt int;
+            begin
+              select count(*) into v_cnt from public.supplier_trade_secrets;
+              if v_cnt <> 0 then raise exception 'OEM leaked % trade secrets!', v_cnt; end if;
+            end $$;
+          commit;
+
+          begin;
+            set local role anon;
+            do $$
+            declare v_chain jsonb; v_probe jsonb;
+            begin
+              v_chain := public.verify_hash_chain('CI-DPP-1');
+              if (v_chain->>'chain_valid')::boolean is not true then
+                raise exception 'Hash chain invalid: %', v_chain;
+              end if;
+              v_probe := public.rls_isolation_probe();
+              if (v_probe->>'pg_current_user') <> 'anon' then
+                raise exception 'Anon probe failed: %', v_probe;
+              end if;
+            end $$;
+          commit;
           SQL
