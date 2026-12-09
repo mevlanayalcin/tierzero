@@ -1,0 +1,81 @@
+name: TierZero CI — Build & PostgreSQL 17 RLS Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-typecheck:
+    name: Next.js 16 Build, TypeScript & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm run build
+
+  postgres17-rls-invariants:
+    name: PostgreSQL 17 Migrations, JSON_TABLE & RLS Invariants
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: tierzero_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap Amplify Gen 3 auth & role shim + apply migrations + verify RLS
+        env:
+          PGPASSWORD: ci_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 << "SQL"
+          create schema if not exists extensions;
+          create schema if not exists auth;
+          create role anon nologin;
+          create role authenticated nologin;
+          create table auth."user" (id text primary key, email text, name text);
+          create or replace function auth.uid() returns text language sql stable as $$
+            select nullif(current_setting(request.jwt.claim.sub, true), )
+          $$;
+          grant usage on schema public, extensions, auth to anon, authenticated;
+          grant execute on function auth.uid() to anon, authenticated;
+          SQL
+
+          for f in migrations/*.sql; do
+            echo "Applying $f..."
+            psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+          psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 << "SQL"
+          -- Assert 100% of public tables have RLS enabled
+          do $$
+          declare
+            v_unprotected int;
+            v_total int;
+          begin
+            select count(*) filter (where not relrowsecurity), count(*)
+            into v_unprotected, v_total
+            from pg_class
+            where relnamespace = public::regnamespace and relkind = r;
+            if v_total < 9 or v_unprotected > 0 then
+              raise exception RLS invariant failed: total=%, unprotected=%, v_total, v_unprotected;
+            end if;
+            raise notice RLS_ALL_TABLES_PASS: %/% tables protected, v_total, v_total;
+          end $$;
+          SQL
