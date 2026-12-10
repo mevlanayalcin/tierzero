@@ -52,7 +52,7 @@ export function HashChainAndSearch({ hashChain, onSearch, onSelectPassport }: Pr
         </div>
 
         <div className="max-h-64 overflow-y-auto p-4 space-y-2">
-          {hashChain?.links.map((link) => (
+          {hashChain?.links?.map((link) => (
             <div
               key={link.attestation_id}
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 font-mono text-[11px]"

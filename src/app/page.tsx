@@ -14,20 +14,20 @@ export default async function HomePage() {
   const backend = createServerBackend();
 
   const [rollupRes, blastRes, chainRes, probeRes] = await Promise.all([
-    backend.rpc('get_passport_rollup', { p_passport_code: defaultCode }),
-    backend.rpc('compute_cve_blast_radius', { p_passport_code: defaultCode }),
-    backend.rpc('verify_hash_chain', { p_passport_code: defaultCode }),
-    backend.rpc('rls_isolation_probe', {}),
+    Promise.resolve(backend.rpc('get_passport_rollup', { p_passport_code: defaultCode })).catch(() => null),
+    Promise.resolve(backend.rpc('compute_cve_blast_radius', { p_passport_code: defaultCode })).catch(() => null),
+    Promise.resolve(backend.rpc('verify_hash_chain', { p_passport_code: defaultCode })).catch(() => null),
+    Promise.resolve(backend.rpc('rls_isolation_probe', {})).catch(() => null),
   ]);
 
   return (
     <TierZeroWorkbench
       initial={{
         passportCode: defaultCode,
-        rollup: (rollupRes.data as PassportRollupResponse) ?? null,
-        blastRadius: (blastRes.data as BlastRadiusResponse) ?? null,
-        hashChain: (chainRes.data as HashChainResponse) ?? null,
-        probe: (probeRes.data as RlsProbeResponse) ?? null,
+        rollup: (rollupRes?.data as PassportRollupResponse) ?? null,
+        blastRadius: (blastRes?.data as BlastRadiusResponse) ?? null,
+        hashChain: (chainRes?.data as HashChainResponse) ?? null,
+        probe: (probeRes?.data as RlsProbeResponse) ?? null,
       }}
     />
   );

@@ -16,10 +16,14 @@ const USERS = [
   { email: 'auditor@tuv-notified.example', name: 'Dr. Clara Novak (EU Auditor)', orgSlug: 'eurocert-auditor', role: 'auditor', title: 'EU Notified Body 2941 Lead Assessor' },
 ];
 
+const CLOUD_ENV = process.env.TIERZERO_CLOUD_ENV || null;
 function dbQuery(sql) {
   const tmpSql = '/tmp/tierzero_seed_query.sql';
   fs.writeFileSync(tmpSql, sql, 'utf8');
-  return execSync(`PATH="$HOME/.local/bin:$PATH" aws amplifygen3 local db query "$(cat ${tmpSql})"`, {
+  const cmd = CLOUD_ENV
+    ? `PATH="$HOME/.local/bin:$PATH" aws amplifygen3 db query --app tierzero --env ${CLOUD_ENV} --file ${tmpSql} --profile tierzero --region us-east-1`
+    : `PATH="$HOME/.local/bin:$PATH" aws amplifygen3 local db query "$(cat ${tmpSql})"`;
+  return execSync(cmd, {
     encoding: 'utf8',
     stdio: ['pipe', 'pipe', 'pipe'],
   });

@@ -18,14 +18,14 @@ export default async function PublicPassportPage({
   const backend = createServerBackend();
 
   const [rollupRes, blastRes, chainRes] = await Promise.all([
-    backend.rpc('get_passport_rollup', { p_passport_code: passportCode }),
-    backend.rpc('compute_cve_blast_radius', { p_passport_code: passportCode }),
-    backend.rpc('verify_hash_chain', { p_passport_code: passportCode }),
+    Promise.resolve(backend.rpc('get_passport_rollup', { p_passport_code: passportCode })).catch(() => null),
+    Promise.resolve(backend.rpc('compute_cve_blast_radius', { p_passport_code: passportCode })).catch(() => null),
+    Promise.resolve(backend.rpc('verify_hash_chain', { p_passport_code: passportCode })).catch(() => null),
   ]);
 
-  const rollup = rollupRes.data as PassportRollupResponse | null;
-  const blast = blastRes.data as BlastRadiusResponse | null;
-  const chain = chainRes.data as HashChainResponse | null;
+  const rollup = (rollupRes?.data as PassportRollupResponse | null) ?? null;
+  const blast = (blastRes?.data as BlastRadiusResponse | null) ?? null;
+  const chain = (chainRes?.data as HashChainResponse | null) ?? null;
 
   if (!rollup?.found || !rollup.passport || !rollup.blind_rollup) {
     return (
@@ -109,9 +109,9 @@ export default async function PublicPassportPage({
 
         <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
           <h2 className="font-mono text-xs font-bold uppercase tracking-wider text-slate-500">
-            EU Cyber Resilience Act (CRA) Active Advisories ({blast?.blast_radius_impacts.length ?? 0})
+            EU Cyber Resilience Act (CRA) Active Advisories ({blast?.blast_radius_impacts?.length ?? 0})
           </h2>
-          {blast && blast.blast_radius_impacts.length > 0 ? (
+          {blast && (blast.blast_radius_impacts?.length ?? 0) > 0 ? (
             <div className="mt-3 space-y-3">
               {blast.blast_radius_impacts.map((imp) => (
                 <div key={imp.alert_id} className="rounded-lg border border-red-200 bg-red-50/70 p-4 text-xs">
@@ -142,7 +142,7 @@ export default async function PublicPassportPage({
             Verified Append-Only Attestation Proof ({chain?.links.length ?? 0} SHA-256 Links)
           </h2>
           <div className="mt-3 space-y-1.5 font-mono text-[11px]">
-            {chain?.links.map((l) => (
+            {chain?.links?.map((l) => (
               <div key={l.attestation_id} className="flex justify-between rounded bg-slate-50 px-3 py-1.5 border border-slate-200">
                 <span>
                   #{l.attestation_id} · Tier-{l.tier_depth} · {l.attestation_type}
