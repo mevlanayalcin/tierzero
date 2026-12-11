@@ -268,7 +268,7 @@ async function main() {
         (select id from public.bom_nodes where component_code='NX840-PACK'),
         (select id from public.organizations where slug='nordvolt-oem'),
         'CARBON_FOOTPRINT', 310.0000, null, null, null,
-        'evidence/nx840/oem-final-assembly-iso14067.pdf',
+        null,
         '{"methodology":"EU_2023_1542_Annex_II","facility":"Leipzig_Plant_2","renewable_electricity_pct":94.2}'::jsonb,
         '${userIds['nordvolt-oem']}'
       ),
@@ -277,7 +277,7 @@ async function main() {
         (select id from public.bom_nodes where component_code='AP-THERM-800'),
         (select id from public.organizations where slug='alpinpack-t1'),
         'CARBON_FOOTPRINT', 84.5000, null, null, null,
-        'evidence/nx840/alpinpack-module-lca-2026.pdf',
+        null,
         '{"methodology":"ISO_14067","secondary_aluminum_pct":78.0,"verified_by":"BureauVeritas"}'::jsonb,
         '${userIds['alpinpack-t1']}'
       ),
@@ -286,7 +286,7 @@ async function main() {
         (select id from public.bom_nodes where component_code='BC-NMC811-120AH'),
         (select id from public.organizations where slug='balticcell-t2'),
         'RECYCLED_CONTENT', 20.6500, 18.40, 7.20, 8.10,
-        'evidence/nx840/balticcell-nmc811-recycled-2026.json',
+        null,
         '{"eu_2031_targets_met":true,"cobalt_min_16pct":true,"lithium_min_6pct":true,"nickel_min_6pct":true,"oecd_due_diligence":"PASS"}'::jsonb,
         '${userIds['balticcell-t2']}'
       ),
@@ -295,7 +295,7 @@ async function main() {
         (select id from public.bom_nodes where component_code='RC-NMC811-AUX'),
         (select id from public.organizations where slug='rhinecell-t2'),
         'RECYCLED_CONTENT', 23.1000, 21.00, 8.40, 9.50,
-        'evidence/nx840/rhinecell-aux-recycled-2026.json',
+        null,
         '{"eu_2031_targets_met":true,"hydro_smelting":true,"oecd_due_diligence":"PASS"}'::jsonb,
         '${userIds['rhinecell-t2']}'
       ),
@@ -304,7 +304,7 @@ async function main() {
         (select id from public.bom_nodes where component_code='HL-BMS-RTOS-42'),
         (select id from public.organizations where slug='helios-bms-t3'),
         'CARBON_FOOTPRINT', 18.2500, null, null, null,
-        'evidence/nx840/helios-bms-pcb-lca.json',
+        null,
         '{"pcb_layers":8,"rohs_compliant":true,"reach_svhc_free":true}'::jsonb,
         '${userIds['helios-bms-t3']}'
       ),
@@ -313,7 +313,7 @@ async function main() {
         (select id from public.bom_nodes where component_code='GW910-UNIT'),
         (select id from public.organizations where slug='nordvolt-oem'),
         'DUE_DILIGENCE', 42.8000, null, null, null,
-        'evidence/gw910/cra-conformity-module-h.pdf',
+        null,
         '{"cra_class":"Important_Class_II","en_303_645":true,"iec_62443_4_2":"SL2"}'::jsonb,
         '${userIds['nordvolt-oem']}'
       );
