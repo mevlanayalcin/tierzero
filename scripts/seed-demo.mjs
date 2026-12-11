@@ -86,7 +86,7 @@ async function main() {
   }
 
   const seedSql = `
-    alter table public.compliance_attestations disable trigger all;
+    alter table public.compliance_attestations disable trigger user;
     truncate table
       public.vulnerability_alerts,
       public.sbom_packages,
@@ -98,7 +98,7 @@ async function main() {
       public.org_memberships,
       public.organizations
     restart identity cascade;
-    alter table public.compliance_attestations enable trigger all;
+    alter table public.compliance_attestations enable trigger user;
 
     insert into public.organizations (slug, name, tier_level, tier_label, country_code, eu_eori, is_public_issuer) values
       ('nordvolt-oem', 'NordVolt Mobility GmbH', 0, 'Tier-0 OEM', 'DE', 'DE814920451000', true),

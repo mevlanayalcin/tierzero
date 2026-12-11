@@ -310,7 +310,10 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
 
     const isAuthBlocked =
       Boolean(res.error) &&
-      (res.error?.code === '42501' || res.status === 401 || res.status === 403);
+      (res.error?.code === '42501' ||
+        res.error?.code === 'WRITE_CONFLICT' ||
+        res.status === 401 ||
+        res.status === 403);
 
     addTrace(
       'POST',

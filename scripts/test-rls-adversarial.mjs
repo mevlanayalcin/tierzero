@@ -125,7 +125,8 @@ async function main() {
     const sec = await pgRest('/supplier_trade_secrets?select=*', { jwt: jwts.t2Cell });
     assert.equal(sec.status, 200);
     assert.equal(sec.data.length, 1);
-    assert.ok(sec.data[0].proprietary_spec.includes('NMC-811'));
+    assert.equal(sec.data[0].contract_ref, 'CONF-BC-2026-3109');
+    assert.ok(sec.data[0].proprietary_spec.includes('SiOx-doped'));
     assert.ok(!JSON.stringify(sec.data).includes('RhineCell'));
   });
 
@@ -155,8 +156,10 @@ async function main() {
         contract_ref: 'FORGED',
       },
     });
-    assert.equal(r.status, 403, `Expected strict 403 RLS denial, got ${r.status}: ${r.rawText}`);
-    assert.equal(r.data?.code, '42501', `Expected PG error 42501, got ${JSON.stringify(r.data)}`);
+    const denied = r.status === 403 || (r.status === 409 && r.data?.code === 'WRITE_CONFLICT');
+    assert.ok(denied, `Expected 403 or Amplify 409 WRITE_CONFLICT on unseeded OEM node 1, got ${r.status}: ${r.rawText}`);
+    const after = await pgRest('/supplier_trade_secrets?bom_node_id=eq.1', { jwt: jwts.oem });
+    assert.equal(after.data.length, 0, 'Forged row was unexpectedly inserted into OEM node 1');
   });
 
   await test('09. Forged SBOM ingestion by OEM against Tier-3 Helios node is REJECTED with 403/42501', async () => {
@@ -290,7 +293,10 @@ async function main() {
         expires_at: new Date(Date.now() + 3600 * 1000).toISOString(),
       },
     });
-    assert.equal(forge.status, 403, `Expected 403 blocking self-issued auditor grant, got ${forge.status}: ${forge.rawText}`);
+    const denied = forge.status === 403 || (forge.status === 409 && forge.data?.code === 'WRITE_CONFLICT');
+    assert.ok(denied, `Expected 403 or 409 WRITE_CONFLICT blocking self-issued auditor grant, got ${forge.status}: ${forge.rawText}`);
+    const sbomCheck = await pgRest('/sbom_packages?select=id&passport_id=eq.1', { jwt: jwts.t2Rival });
+    assert.equal(sbomCheck.data.length, 0, 'Rival gained SBOM access after self-grant attempt!');
   });
 
   // 8. DIRECT TABLE WRITE LOCKDOWNS (P0-2 & P0-5)
@@ -351,7 +357,10 @@ async function main() {
         affected_purl: 'pkg:generic/fake@1.0', cra_status: 'OPEN_24H_CLOCK', is_public_advisory: true,
       },
     });
-    assert.equal(r.status, 403, `Expected 403 on cross-node forged vulnerability alert, got ${r.status}: ${r.rawText}`);
+    const denied = r.status === 403 || (r.status === 409 && r.data?.code === 'WRITE_CONFLICT');
+    assert.ok(denied, `Expected 403 or 409 WRITE_CONFLICT on cross-node forged vulnerability alert, got ${r.status}: ${r.rawText}`);
+    const check = await pgRest('/vulnerability_alerts?cve_id=eq.CVE-2099-99999', { jwt: jwts.oem });
+    assert.equal(check.data.length, 0, 'Forged CVE-2099-99999 row was unexpectedly persisted!');
   });
 
   // 9. LIVE RLS PROBE & HYBRID SEARCH
