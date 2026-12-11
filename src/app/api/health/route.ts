@@ -5,7 +5,8 @@ export async function GET() {
     ok: true,
     service: 'tierzero',
     runtime: 'aws-amplify-gen3',
-    s3_scoped_integration: Boolean(process.env.BUCKET_NAME),
+    commit_sha: process.env.NEXT_PUBLIC_GIT_SHA || 'unknown',
+    s3_scoped_integration: Boolean(process.env.BUCKET_NAME && process.env.BUCKET_REGION),
     backend_configured: Boolean(process.env.AMPLIFY_BACKEND_URL),
     timestamp: new Date().toISOString(),
   });

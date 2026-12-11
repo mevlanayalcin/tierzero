@@ -23,9 +23,30 @@ export default async function PublicPassportPage({
     Promise.resolve(backend.rpc('verify_hash_chain', { p_passport_code: passportCode })).catch(() => null),
   ]);
 
-  const rollup = (rollupRes?.data as PassportRollupResponse | null) ?? null;
-  const blast = (blastRes?.data as BlastRadiusResponse | null) ?? null;
-  const chain = (chainRes?.data as HashChainResponse | null) ?? null;
+  const rollupUnavailable = !rollupRes || Boolean(rollupRes.error) || !rollupRes.data;
+  const rollup = !rollupUnavailable ? (rollupRes.data as PassportRollupResponse) : null;
+  const blastUnavailable = !blastRes || Boolean(blastRes.error) || !blastRes.data;
+  const blast = !blastUnavailable ? (blastRes.data as BlastRadiusResponse) : null;
+  const chainUnavailable = !chainRes || Boolean(chainRes.error) || !chainRes.data;
+  const chain = !chainUnavailable ? (chainRes.data as HashChainResponse) : null;
+
+  if (rollupUnavailable) {
+    return (
+      <main className="mx-auto max-w-3xl px-6 py-16">
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-8 text-amber-950">
+          <h1 className="font-mono text-lg font-bold">
+            Passport Registry Temporarily Unavailable (503)
+          </h1>
+          <p className="mt-2 text-sm">
+            Unable to verify passport <span className="font-mono font-semibold">{passportCode}</span> or its EU CRA vulnerability status against the PostgreSQL 17 backend right now. Do not treat this response as a clean compliance or security result.
+          </p>
+          <Link href="/" className="mt-4 inline-block text-sm font-semibold text-blue-700 underline">
+            Return to TierZero Workbench
+          </Link>
+        </div>
+      </main>
+    );
+  }
 
   if (!rollup?.found || !rollup.passport || !rollup.blind_rollup) {
     return (
@@ -44,6 +65,8 @@ export default async function PublicPassportPage({
 
   const p = rollup.passport;
   const r = rollup.blind_rollup;
+  const impacts = blast?.blast_radius_impacts ?? [];
+  const links = chain?.links ?? [];
 
   return (
     <main className="min-h-screen bg-slate-50 px-4 py-10 text-slate-900">
@@ -60,8 +83,14 @@ export default async function PublicPassportPage({
         <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
           <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
             <span className="rounded bg-slate-900 px-2 py-0.5 font-bold text-white">{p.passport_code}</span>
-            <span className="rounded bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-800">
-              {r.hash_chain_valid ? 'CRYPTOGRAPHICALLY VERIFIED' : 'UNVERIFIED'}
+            <span
+              className={`rounded px-2 py-0.5 font-semibold ${
+                r.hash_chain_valid
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : 'bg-red-100 text-red-800'
+              }`}
+            >
+              {r.hash_chain_valid ? 'SHA-256 CHAIN VERIFIED' : 'CHAIN UNVERIFIED'}
             </span>
             <span className="text-slate-500">GTIN {p.gtin}</span>
           </div>
@@ -101,7 +130,7 @@ export default async function PublicPassportPage({
             <div>
               <dt className="font-mono text-slate-500">pgcrypto Chain Head</dt>
               <dd className="mt-1 font-mono text-[11px] font-semibold text-emerald-700 truncate">
-                {r.latest_chain_hash?.slice(0, 18)}...
+                {r.latest_chain_hash ? `${r.latest_chain_hash.slice(0, 18)}...` : 'N/A'}
               </dd>
             </div>
           </dl>
@@ -109,11 +138,15 @@ export default async function PublicPassportPage({
 
         <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
           <h2 className="font-mono text-xs font-bold uppercase tracking-wider text-slate-500">
-            EU Cyber Resilience Act (CRA) Active Advisories ({blast?.blast_radius_impacts?.length ?? 0})
+            EU Cyber Resilience Act (CRA) Active Advisories ({blastUnavailable ? 'UNAVAILABLE' : impacts.length})
           </h2>
-          {blast && (blast.blast_radius_impacts?.length ?? 0) > 0 ? (
+          {blastUnavailable ? (
+            <p className="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+              Advisory lookup temporarily unavailable. Vulnerability status cannot be confirmed right now.
+            </p>
+          ) : impacts.length > 0 ? (
             <div className="mt-3 space-y-3">
-              {blast.blast_radius_impacts.map((imp) => (
+              {impacts.map((imp) => (
                 <div key={imp.alert_id} className="rounded-lg border border-red-200 bg-red-50/70 p-4 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
                     <span className="font-bold text-red-800">
@@ -125,7 +158,7 @@ export default async function PublicPassportPage({
                   </div>
                   <p className="mt-1.5 text-slate-700">{imp.summary}</p>
                   <div className="mt-2 font-mono text-[11px] text-slate-600">
-                    Path: {imp.propagation_path.join(' → ')} (Tier-2/3 vendor identities redacted via Postgres RLS)
+                    Path: {imp.propagation_path.join(' → ')} (Tier-1/2/3 component &amp; vendor identities redacted via Postgres RLS)
                   </div>
                 </div>
               ))}
@@ -139,18 +172,26 @@ export default async function PublicPassportPage({
 
         <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
           <h2 className="font-mono text-xs font-bold uppercase tracking-wider text-slate-500">
-            Verified Append-Only Attestation Proof ({chain?.links.length ?? 0} SHA-256 Links)
+            Append-Only Attestation Proof ({chainUnavailable ? 'UNAVAILABLE' : `${links.length} SHA-256 Links`})
           </h2>
-          <div className="mt-3 space-y-1.5 font-mono text-[11px]">
-            {chain?.links?.map((l) => (
-              <div key={l.attestation_id} className="flex justify-between rounded bg-slate-50 px-3 py-1.5 border border-slate-200">
-                <span>
-                  #{l.attestation_id} · Tier-{l.tier_depth} · {l.attestation_type}
-                </span>
-                <span className="text-emerald-700 font-semibold">sha256:{l.stored_hash_prefix} ✓</span>
-              </div>
-            ))}
-          </div>
+          {chainUnavailable ? (
+            <p className="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+              Attestation chain verification temporarily unavailable.
+            </p>
+          ) : (
+            <div className="mt-3 space-y-1.5 font-mono text-[11px]">
+              {links.map((l) => (
+                <div key={l.attestation_id} className="flex justify-between rounded bg-slate-50 px-3 py-1.5 border border-slate-200">
+                  <span>
+                    #{l.attestation_id} · Tier-{l.tier_depth} · {l.attestation_type}
+                  </span>
+                  <span className={`font-semibold ${l.valid ? 'text-emerald-700' : 'text-red-700'}`}>
+                    sha256:{l.stored_hash_prefix} {l.valid ? '✓' : '✗ INVALID'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       </div>
     </main>

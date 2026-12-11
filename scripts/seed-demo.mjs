@@ -1,9 +1,12 @@
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
-const localCfg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'amplify.local.json'), 'utf8'));
-const ENDPOINT = process.env.AMPLIFY_BACKEND_URL || localCfg.local.endpoint;
+const localCfgPath = path.join(process.cwd(), 'amplify.local.json');
+const localCfg = fs.existsSync(localCfgPath) ? JSON.parse(fs.readFileSync(localCfgPath, 'utf8')) : null;
+const ENDPOINT = process.env.AMPLIFY_BACKEND_URL || localCfg?.local?.endpoint;
+if (!ENDPOINT) throw new Error('Set AMPLIFY_BACKEND_URL or create amplify.local.json');
 const API_KEY = process.env.AMPLIFY_BACKEND_PUBLISHABLE_KEY || 'hpk_v1.local';
 const DEMO_PASSWORD = process.env.TIERZERO_DEMO_PASSWORD || 'TierZero2027!';
 
@@ -17,16 +20,29 @@ const USERS = [
 ];
 
 const CLOUD_ENV = process.env.TIERZERO_CLOUD_ENV || null;
+const ALLOWED_CLOUD_ENVS = new Set(['preview', 'production']);
+if (CLOUD_ENV) {
+  if (!ALLOWED_CLOUD_ENVS.has(CLOUD_ENV)) {
+    throw new Error(`Unsupported TIERZERO_CLOUD_ENV: ${CLOUD_ENV}`);
+  }
+  if (CLOUD_ENV === 'production' && process.env.TIERZERO_ALLOW_PROD_RESEED !== '1') {
+    throw new Error('Refusing destructive production reseed without TIERZERO_ALLOW_PROD_RESEED=1');
+  }
+}
+
 function dbQuery(sql) {
-  const tmpSql = '/tmp/tierzero_seed_query.sql';
-  fs.writeFileSync(tmpSql, sql, 'utf8');
-  const cmd = CLOUD_ENV
-    ? `PATH="$HOME/.local/bin:$PATH" aws amplifygen3 db query --app tierzero --env ${CLOUD_ENV} --file ${tmpSql} --profile tierzero --region us-east-1`
-    : `PATH="$HOME/.local/bin:$PATH" aws amplifygen3 local db query "$(cat ${tmpSql})"`;
-  return execSync(cmd, {
-    encoding: 'utf8',
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tierzero-seed-'));
+  const tmpSql = path.join(dir, 'query.sql');
+  const env = { ...process.env, PATH: `${os.homedir()}/.local/bin:/usr/local/bin:${process.env.PATH || ''}` };
+  try {
+    fs.writeFileSync(tmpSql, sql, { encoding: 'utf8', mode: 0o600 });
+    const args = CLOUD_ENV
+      ? ['amplifygen3', 'db', 'query', '--app', 'tierzero', '--env', CLOUD_ENV, '--file', tmpSql, '--profile', 'tierzero', '--region', 'us-east-1']
+      : ['amplifygen3', 'local', 'db', 'query', sql];
+    return execFileSync('aws', args, { encoding: 'utf8', env, stdio: ['pipe', 'pipe', 'pipe'] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 async function ensureUser(u) {
@@ -63,12 +79,14 @@ async function main() {
   console.log(`[seed] Target endpoint: ${ENDPOINT}`);
   const userIds = {};
   for (const u of USERS) {
-    userIds[u.orgSlug] = await ensureUser(u);
+    const uid = await ensureUser(u);
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(uid)) throw new Error(`Unexpected Better Auth user ID format: ${uid}`);
+    userIds[u.orgSlug] = uid;
     console.log(`[seed] User ready: ${u.email} -> ${userIds[u.orgSlug]}`);
   }
 
   const seedSql = `
-    alter table public.compliance_attestations disable trigger trg_block_attestation_mutation;
+    alter table public.compliance_attestations disable trigger all;
     truncate table
       public.vulnerability_alerts,
       public.sbom_packages,
@@ -80,7 +98,7 @@ async function main() {
       public.org_memberships,
       public.organizations
     restart identity cascade;
-    alter table public.compliance_attestations enable trigger trg_block_attestation_mutation;
+    alter table public.compliance_attestations enable trigger all;
 
     insert into public.organizations (slug, name, tier_level, tier_label, country_code, eu_eori, is_public_issuer) values
       ('nordvolt-oem', 'NordVolt Mobility GmbH', 0, 'Tier-0 OEM', 'DE', 'DE814920451000', true),
@@ -138,7 +156,7 @@ async function main() {
       '${userIds['eurocert-auditor']}',
       (select id from public.organizations where slug='eurocert-auditor'),
       'EU_BAT_2023_1542_AND_CRA_AUDIT',
-      now() + interval '72 hours'
+      now() + interval '45 days'
     );
 
     insert into public.bom_nodes (passport_id, parent_node_id, ltree_path, tier_depth, component_code, component_name, component_kind, supplier_org_id, buyer_org_id, quantity_per_unit, is_public_component)
@@ -347,9 +365,9 @@ async function main() {
     ],
   };
 
-  for (const [node, sbom, s3Key] of [
-    [bmsNode, bmsSbom, 'sboms/nx840/helios-bms-v4.2.cdx.json'],
-    [ocppNode, ocppSbom, 'sboms/gw910/helios-ocpp-v2.1.cdx.json'],
+  for (const [node, sbom] of [
+    [bmsNode, bmsSbom],
+    [ocppNode, ocppSbom],
   ]) {
     const rpcRes = await fetch(`${ENDPOINT}/rest/rpc/ingest_cyclonedx_sbom`, {
       method: 'POST',
@@ -358,9 +376,12 @@ async function main() {
         authorization: `Bearer ${heliosJwt}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ p_bom_node_id: node.id, p_sbom: sbom, p_s3_key: s3Key }),
+      body: JSON.stringify({ p_bom_node_id: node.id, p_sbom: sbom, p_s3_key: null }),
     });
     const rpcBody = await rpcRes.json();
+    if (!rpcRes.ok || !rpcBody?.ok) {
+      throw new Error(`Seed SBOM ingest failed (${node.component_code}): HTTP ${rpcRes.status} ${JSON.stringify(rpcBody)}`);
+    }
     console.log(`[seed] PG17 JSON_TABLE SBOM ingest (${node.component_code}):`, JSON.stringify(rpcBody));
   }
 
@@ -373,14 +394,14 @@ async function main() {
       (select id from public.bom_nodes where component_code='HL-BMS-RTOS-42'),
       (select id from public.sbom_packages where pkg_name='mbedtls' limit 1),
       'CVE-2024-28960',
-      'OSV-2024-MBEDTLS-351',
-      'CRITICAL',
-      9.1,
+      'CVE-2024-28960',
+      'HIGH',
+      8.2,
       true,
-      'Heap buffer overflow in mbedTLS X.509 certificate verification during BMS OTA handshake; triggers mandatory EU CRA Art. 14 24-hour ENISA early warning.',
+      'PSA Crypto API mishandles shared memory across untrusted protection domains in Mbed TLS < 3.6.0 (CISA-ADP CVSS 3.1: 8.2 High; EU CRA Art. 14 demo scenario).',
       'pkg:generic/mbedtls@3.5.1',
       '3.6.0',
-      now() + interval '18 hours 40 minutes',
+      now() + interval '23 hours',
       'OPEN_24H_CLOCK',
       true
     );

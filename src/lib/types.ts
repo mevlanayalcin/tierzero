@@ -122,6 +122,7 @@ export interface PassportRollupResponse {
     recycled_cobalt_pct: number | null;
     recycled_lithium_pct: number | null;
     recycled_nickel_pct: number | null;
+    meets_eu_2031_recycled_targets?: boolean;
     sealed_bom_nodes: number;
     max_tier_depth: number;
     verified_sbom_packages: number;
@@ -141,8 +142,8 @@ export interface TopologyNode {
   tier_depth: number;
   component_code: string;
   component_name: string;
-  component_kind: string;
-  quantity_per_unit: number;
+  component_kind: string | null;
+  quantity_per_unit: number | null;
   supplier_visible: boolean;
   supplier_display: string;
   direct_cve_count: number;
@@ -152,24 +153,26 @@ export interface TopologyNode {
 export interface BlastRadiusImpact {
   alert_id: number;
   cve_id: string;
-  osv_id: string;
-  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+  osv_id: string | null;
+  severity: string;
   cvss_score: number;
   actively_exploited: boolean;
-  enisa_24h_deadline_at: string;
   cra_status: string;
+  enisa_24h_deadline_at: string;
   affected_purl: string;
   fixed_version: string | null;
   summary: string;
+  origin_tier: number;
   hops_to_finished_product: number;
   propagation_path: string[];
+  propagation_node_ids?: number[];
 }
 
 export interface BlastRadiusResponse {
   found: boolean;
   passport_code?: string;
-  topology: TopologyNode[];
-  blast_radius_impacts: BlastRadiusImpact[];
+  topology?: TopologyNode[];
+  blast_radius_impacts?: BlastRadiusImpact[];
 }
 
 export interface HashChainLink {
@@ -186,8 +189,8 @@ export interface HashChainLink {
 export interface HashChainResponse {
   found: boolean;
   passport_code?: string;
-  chain_valid: boolean;
-  links: HashChainLink[];
+  chain_valid?: boolean;
+  links?: HashChainLink[];
 }
 
 export interface RlsProbeResponse {
@@ -220,20 +223,17 @@ export interface TradeSecretRow {
   upstream_sub_supplier_name: string;
   proprietary_spec: string;
   contract_ref: string;
-  updated_at: string;
 }
 
 export interface SbomPackageRow {
   id: number;
   passport_id: number;
   bom_node_id: number;
-  supplier_org_id: number;
   pkg_name: string;
   pkg_version: string;
   purl: string;
   ecosystem: string;
   license_spdx: string;
-  raw_source_hash: string;
   ingested_at: string;
 }
 

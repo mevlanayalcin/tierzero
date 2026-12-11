@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import QRCode from 'qrcode';
 import {
@@ -45,9 +45,10 @@ const PASSPORT_LIST = [
   { code: 'EU-IOT-2026-GW910', short: 'GW-910 V2G Controller (EU CRA Class II)' },
 ];
 
-function formatCountdown(targetIso: string | null): string {
+function formatCountdown(targetIso: string | null, nowMs: number): string {
   if (!targetIso) return 'None active';
-  const diff = new Date(targetIso).getTime() - Date.now();
+  if (nowMs === 0) return 'Syncing clock...';
+  const diff = new Date(targetIso).getTime() - nowMs;
   if (diff <= 0) return 'DEADLINE ELAPSED';
   const hrs = Math.floor(diff / 3600000);
   const mins = Math.floor((diff % 3600000) / 60000);
@@ -55,8 +56,9 @@ function formatCountdown(targetIso: string | null): string {
   return `${String(hrs).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
 }
 
-function daysUntil(dateStr: string): number {
-  const diff = new Date(`${dateStr}T00:00:00Z`).getTime() - Date.now();
+function daysUntil(dateStr: string, nowMs: number): number {
+  if (nowMs === 0) return 0;
+  const diff = new Date(`${dateStr}T00:00:00Z`).getTime() - nowMs;
   return Math.max(0, Math.ceil(diff / 86400000));
 }
 
@@ -65,6 +67,8 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
   const [activeRole, setActiveRole] = useState<DemoRoleId>('anon');
   const [switchingRole, setSwitchingRole] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [topologyError, setTopologyError] = useState<string | null>(null);
 
   const [rollup, setRollup] = useState<PassportRollupResponse | null>(initial.rollup);
   const [blastRadius, setBlastRadius] = useState<BlastRadiusResponse | null>(initial.blastRadius);
@@ -76,7 +80,10 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
   const [traces, setTraces] = useState<TraceLogEntry[]>([]);
   const [showProofDrawer, setShowProofDrawer] = useState(true);
   const [qrSvg, setQrSvg] = useState<string>('');
-  const [enisaClock, setEnisaClock] = useState<string>('');
+  const [nowMs, setNowMs] = useState<number>(0);
+
+  // Monotonic request generation prevents stale responses from earlier roles/passports overwriting UI
+  const reqGenRef = useRef(0);
 
   const addTrace = useCallback((method: string, endpoint: string, pgRole: string, status: number | string, summary: string) => {
     const entry: TraceLogEntry = {
@@ -104,20 +111,23 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       .catch(() => setQrSvg(''));
   }, [passportCode]);
 
-  // Live 1-second tick for EU CRA Art. 14 24-hour ENISA clock
+  // Live 1-second tick for EU CRA Art. 14 24-hour ENISA clock & grant expiry
   useEffect(() => {
-    const deadline = rollup?.blind_rollup?.earliest_enisa_24h_deadline ?? null;
-    const update = () => setEnisaClock(formatCountdown(deadline));
-    update();
-    const id = setInterval(update, 1000);
-    return () => clearInterval(id);
-  }, [rollup?.blind_rollup?.earliest_enisa_24h_deadline]);
+    const tick = () => setNowMs(Date.now());
+    const init = setTimeout(tick, 0);
+    const t = setInterval(tick, 1000);
+    return () => {
+      clearTimeout(init);
+      clearInterval(t);
+    };
+  }, []);
 
   const loadAllForCurrentSession = useCallback(
-    async (code: string, roleHint: DemoRoleId) => {
+    async (code: string) => {
+      const gen = ++reqGenRef.current;
       setRefreshing(true);
+      setTopologyError(null);
       const backend = getBrowserBackend();
-      const roleLabel = roleHint === 'anon' ? 'anon' : 'authenticated';
 
       try {
         const [rollupRes, blastRes, chainRes, probeRes] = await Promise.all([
@@ -127,14 +137,32 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
           backend.rpc('rls_isolation_probe', {}),
         ]);
 
-        if (rollupRes.data) setRollup(rollupRes.data as PassportRollupResponse);
-        if (blastRes.data) setBlastRadius(blastRes.data as BlastRadiusResponse);
-        if (chainRes.data) setHashChain(chainRes.data as HashChainResponse);
+        if (gen !== reqGenRef.current) return;
 
-        const pData = probeRes.data as RlsProbeResponse | null;
+        if (rollupRes.data && !rollupRes.error) {
+          setRollup(rollupRes.data as PassportRollupResponse);
+        } else {
+          setRollup(null);
+        }
+
+        if (blastRes.data && !blastRes.error) {
+          setBlastRadius(blastRes.data as BlastRadiusResponse);
+          setTopologyError(null);
+        } else {
+          setBlastRadius(null);
+          setTopologyError(blastRes.error?.message || 'Failed to compute BOM blast radius.');
+        }
+
+        if (chainRes.data && !chainRes.error) {
+          setHashChain(chainRes.data as HashChainResponse);
+        } else {
+          setHashChain(null);
+        }
+
+        const pData = !probeRes.error ? (probeRes.data as RlsProbeResponse | null) : null;
         if (pData) setProbe(pData);
 
-        const actualPgRole = pData?.pg_current_user || roleLabel;
+        const actualPgRole = pData?.pg_current_user || 'anon';
         addTrace(
           'POST',
           '/rest/rpc/rls_isolation_probe',
@@ -150,6 +178,8 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
             backend.from('sbom_packages').select('*').order('id', { ascending: true }),
             backend.from('auditor_grants').select('id,passport_id,scope_label,expires_at,revoked_at'),
           ]);
+
+          if (gen !== reqGenRef.current) return;
 
           const secs = Array.isArray(secRes.data) ? (secRes.data as TradeSecretRow[]) : [];
           const sboms = Array.isArray(sbomRes.data) ? (sbomRes.data as SbomPackageRow[]) : [];
@@ -176,18 +206,23 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
           setTradeSecrets([]);
           setSbomPackages([]);
           setAuditorGrants([]);
-          // Explicitly probe raw anon denial so trace reflects real Postgres 401/403
           const secAnon = await backend.from('supplier_trade_secrets').select('*');
+          if (gen !== reqGenRef.current) return;
+          const anonDenied = Boolean(secAnon.error);
           addTrace(
             'GET',
             '/rest/supplier_trade_secrets',
             'anon',
-            secAnon.status ?? 401,
-            'DENIED_BY_GRANT (0 rows leaked to anon)'
+            secAnon.status ?? (anonDenied ? 401 : 200),
+            anonDenied
+              ? `DENIED_BY_GRANT (${secAnon.error?.code || secAnon.status})`
+              : `Returned ${Array.isArray(secAnon.data) ? secAnon.data.length : 0} rows`
           );
         }
       } finally {
-        setRefreshing(false);
+        if (gen === reqGenRef.current) {
+          setRefreshing(false);
+        }
       }
     },
     [addTrace]
@@ -203,13 +238,20 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       const matched = DEMO_ROLES.find((r) => r.email && r.email === email);
       const roleId: DemoRoleId = matched ? matched.id : 'anon';
       setActiveRole(roleId);
-      await loadAllForCurrentSession(passportCode, roleId);
+      await loadAllForCurrentSession(passportCode);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function handleRoleSwitch(targetId: DemoRoleId) {
     setSwitchingRole(true);
+    setAuthError(null);
+    // Immediately wipe sensitive browser state before changing identity
+    setTradeSecrets([]);
+    setSbomPackages([]);
+    setAuditorGrants([]);
+    setBlastRadius(null);
+
     const backend = getBrowserBackend();
     const roleDef = DEMO_ROLES.find((r) => r.id === targetId)!;
 
@@ -217,22 +259,28 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       if (!roleDef.email) {
         await backend.auth.signOut();
         addTrace('POST', '/auth/sign-out', 'anon', 200, 'Switched to unauthenticated anon role');
-      } else {
-        await backend.auth.signOut().catch(() => {});
-        const res = await backend.auth.signIn.email({
-          email: roleDef.email,
-          password: DEMO_PASSWORD,
-        });
-        addTrace(
-          'POST',
-          '/auth/sign-in/email',
-          'authenticated',
-          res.error ? 401 : 200,
-          res.error ? `Auth error: ${res.error.message}` : `Better Auth JWT issued for ${roleDef.email}`
-        );
+        setActiveRole('anon');
+        await loadAllForCurrentSession(passportCode);
+        return;
       }
+
+      await backend.auth.signOut().catch(() => {});
+      const res = await backend.auth.signIn.email({
+        email: roleDef.email,
+        password: DEMO_PASSWORD,
+      });
+
+      if (res.error) {
+        addTrace('POST', '/auth/sign-in/email', 'anon', 401, `Auth error: ${res.error.message}`);
+        setAuthError(`Sign-in failed for ${roleDef.label}: ${res.error.message}`);
+        setActiveRole('anon');
+        await loadAllForCurrentSession(passportCode);
+        return;
+      }
+
+      addTrace('POST', '/auth/sign-in/email', 'authenticated', 200, `Better Auth JWT issued for ${roleDef.email}`);
       setActiveRole(targetId);
-      await loadAllForCurrentSession(passportCode, targetId);
+      await loadAllForCurrentSession(passportCode);
     } finally {
       setSwitchingRole(false);
     }
@@ -240,72 +288,80 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
 
   async function handlePassportSelect(code: string) {
     setPassportCode(code);
-    await loadAllForCurrentSession(code, activeRole);
+    await loadAllForCurrentSession(code);
   }
 
   async function handleForgedAttack() {
     const backend = getBrowserBackend();
-    // Attempt cross-tier write into BalticCell (org 3 / bom_node 3) or Tier-3 SBOM RPC (node 5)
-    if (activeRole === 'tier2_cell') {
-      // BalticCell tries attacking rival RhineCell (org 4 / bom_node 4)
-      const res = await backend.from('supplier_trade_secrets').insert({
-        bom_node_id: 4,
-        supplier_org_id: 4,
-        unit_cost_eur: 1.0,
-        internal_margin_pct: 99.0,
-        upstream_sub_supplier_name: 'FORGED_CROSS_TENANT',
-        proprietary_spec: 'FORGED',
-        contract_ref: 'FORGED-ATTACK',
-      });
-      const blocked = Boolean(res.error);
-      addTrace(
-        'POST',
-        '/rest/supplier_trade_secrets',
-        probe?.pg_current_user || 'authenticated',
-        res.status ?? 409,
-        blocked ? `RLS BLOCKED forged insert into rival org 4 (${res.error?.code})` : 'UNEXPECTED'
-      );
-      return {
-        blocked,
-        status: res.status ?? 409,
-        message: res.error?.message || 'Blocked by Postgres RLS WITH CHECK policy',
-      };
-    }
+    // Always target a node the caller does NOT own (and without a pre-existing UNIQUE conflict where possible)
+    // and explicitly assert PostgreSQL authorization error code 42501 / HTTP 401|403 (never accept 23505 conflict).
+    const targetNodeId = activeRole === 'oem' ? 3 : 1;
+    const targetOrgId = activeRole === 'oem' ? 3 : 1;
 
     const res = await backend.from('supplier_trade_secrets').insert({
-      bom_node_id: 3,
-      supplier_org_id: 3,
+      bom_node_id: targetNodeId,
+      supplier_org_id: targetOrgId,
       unit_cost_eur: 1.0,
       internal_margin_pct: 99.0,
       upstream_sub_supplier_name: 'FORGED_CROSS_TENANT',
       proprietary_spec: 'FORGED',
       contract_ref: 'FORGED-ATTACK',
     });
-    const blocked = Boolean(res.error);
+
+    const isAuthBlocked =
+      Boolean(res.error) &&
+      (res.error?.code === '42501' || res.status === 401 || res.status === 403);
+
     addTrace(
       'POST',
       '/rest/supplier_trade_secrets',
       probe?.pg_current_user || 'anon',
       res.status ?? 403,
-      blocked ? `RLS BLOCKED forged write into BalticCell org 3 (${res.error?.code || res.status})` : 'UNEXPECTED'
+      isAuthBlocked
+        ? `RLS/GRANT BLOCKED forged write into org ${targetOrgId} (code=${res.error?.code || res.status})`
+        : `Unexpected response: ${res.error?.code || res.status}`
     );
+
     return {
-      blocked,
+      blocked: isAuthBlocked,
       status: res.status ?? 403,
-      message: res.error?.message || 'Blocked by PostgreSQL RLS / Table Grants',
+      message: res.error?.message || 'Blocked by PostgreSQL RLS WITH CHECK policy',
     };
   }
 
   async function handleIngestAndScan(sbomObj: Record<string, unknown>): Promise<string> {
     const backend = getBrowserBackend();
     const targetNodeCode = passportCode === 'EU-BAT-2027-NX840' ? 'HL-BMS-RTOS-42' : 'HL-OCPP-STACK-21';
-    const targetNode = blastRadius?.topology.find((n) => n.component_code === targetNodeCode);
-    if (!targetNode) return `Error: Switch to Tier-3 Firmware and select a passport containing Helios BMS node.`;
 
-    // Step 1: Call server route for live OSV.dev CVE scan + optional scoped-IAM S3 archive
+    // Resolve owned BOM node strictly from authenticated RLS-gated bom_nodes (not public topology)
+    const nodeRes = await backend
+      .from('bom_nodes')
+      .select('id,passport_id,component_code')
+      .eq('component_code', targetNodeCode)
+      .limit(1);
+
+    const ownedNodes = Array.isArray(nodeRes.data)
+      ? (nodeRes.data as Array<{ id: number; passport_id: number; component_code: string }>)
+      : [];
+    const targetNode = ownedNodes[0];
+    if (!targetNode) {
+      return `Error: Switch to Tier-3 Firmware and select a passport containing your owned node (${targetNodeCode}).`;
+    }
+
+    // Retrieve real Better Auth JWT for authenticated /api/osv-scan authorization
+    const tokRes = await backend.auth.token();
+    const jwt = tokRes.data?.token;
+    if (!jwt) {
+      return 'Error: Active Better Auth JWT required to authorize SBOM scan and S3 evidence archival.';
+    }
+
+    // Step 1: Authenticated server route for live OSV.dev CVE scan + scoped-IAM S3 archive
     const scanRes = await fetch('/api/osv-scan', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${jwt}`,
+      },
       body: JSON.stringify({
         passport_code: passportCode,
         component_code: targetNodeCode,
@@ -317,11 +373,13 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       return `Error: ${scanData.error || 'OSV scan failed'}`;
     }
 
-    // Step 2: Shred CycloneDX 1.5 JSON natively inside PostgreSQL 17 via JSON_TABLE RPC!
+    // Step 2: Shred CycloneDX 1.5 JSON natively inside PostgreSQL 17 via JSON_TABLE RPC
+    // Pass exact uploaded-byte SHA-256 and real S3 key (or null if S3 is not configured — never fabricate!)
     const rpcRes = await backend.rpc('ingest_cyclonedx_sbom', {
       p_bom_node_id: targetNode.id,
       p_sbom: sbomObj,
-      p_s3_key: scanData.s3_evidence_key || `sboms/${passportCode.toLowerCase()}/live-upload.cdx.json`,
+      p_s3_key: scanData.s3_evidence_key ?? null,
+      p_expected_sha256: scanData.sbom_sha256,
     });
 
     if (rpcRes.error) {
@@ -329,63 +387,84 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       return `Error: ${rpcRes.error.message}`;
     }
 
-    const ingested = rpcRes.data as { components_ingested: number; attestation_record_hash: string };
+    const ingested = rpcRes.data as {
+      components_ingested: number;
+      stale_packages_pruned?: number;
+      attestation_record_hash: string;
+    };
     addTrace(
       'POST',
       '/rest/rpc/ingest_cyclonedx_sbom',
       'authenticated',
       200,
-      `PG17 JSON_TABLE shredded ${ingested.components_ingested} pkgs · sha256=${ingested.attestation_record_hash.slice(0, 12)}`
+      `PG17 JSON_TABLE shredded ${ingested.components_ingested} pkgs (pruned ${ingested.stale_packages_pruned ?? 0}) · s3=${scanData.s3_storage_mode} · sha256=${ingested.attestation_record_hash.slice(0, 12)}`
     );
 
-    // Step 3: Upsert any live CVEs returned by OSV.dev into vulnerability_alerts to trigger recursive BOM propagation!
+    // Step 3: Insert new vulnerability findings (DB trigger va_clock_guard enforces server-side 24h deadline & preserves existing status)
     let alertsCreated = 0;
-    const passportId = rollup?.passport?.id;
-    if (passportId && Array.isArray(scanData.findings)) {
+    if (Array.isArray(scanData.findings)) {
       for (const f of scanData.findings) {
         const ins = await backend.from('vulnerability_alerts').upsert(
           {
-            passport_id: passportId,
+            passport_id: targetNode.passport_id,
             bom_node_id: targetNode.id,
             cve_id: f.cve_id,
             osv_id: f.osv_id,
             severity: f.severity,
             cvss_score: f.cvss_score,
-            actively_exploited: f.actively_exploited,
+            actively_exploited: Boolean(f.actively_exploited),
             summary: f.summary,
             affected_purl: f.affected_purl,
             fixed_version: f.fixed_version,
-            enisa_24h_deadline_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
             cra_status: 'OPEN_24H_CLOCK',
-            is_public_advisory: true,
+            is_public_advisory: Boolean(f.actively_exploited),
           },
-          { onConflict: 'bom_node_id,cve_id' }
+          { onConflict: 'bom_node_id,cve_id', ignoreDuplicates: true }
         );
         if (!ins.error) alertsCreated++;
       }
     }
 
-    await loadAllForCurrentSession(passportCode, activeRole);
-    return `PG17 JSON_TABLE shredded ${ingested.components_ingested} components · Hash chain sealed (${ingested.attestation_record_hash.slice(0, 14)}...) · ${scanData.osv_live_reachable ? 'OSV.dev live' : 'CRA ref'} flagged ${alertsCreated} active CVE(s) & updated BOM blast radius.`;
+    await loadAllForCurrentSession(passportCode);
+    const s3Label = scanData.s3_evidence_key
+      ? `S3 Scoped-IAM archived (${scanData.s3_evidence_key})`
+      : 'Hash-only mode (no S3 bucket configured)';
+    return `PG17 JSON_TABLE shredded ${ingested.components_ingested} components · ${s3Label} · Hash chain sealed (${ingested.attestation_record_hash.slice(0, 14)}...) · ${scanData.osv_live_reachable ? 'OSV.dev live' : 'NVD ref'} recorded ${alertsCreated} CVE(s).`;
   }
 
   async function handleToggleAuditorGrant(revoke: boolean) {
     const backend = getBrowserBackend();
-    const grant = auditorGrants[0];
+    const currentPassportId = rollup?.passport?.id;
+    const grant = currentPassportId
+      ? auditorGrants.find((g) => g.passport_id === currentPassportId)
+      : auditorGrants[0];
     if (!grant) return;
+
+    const patchPayload = revoke
+      ? { revoked_at: new Date().toISOString() }
+      : {
+          revoked_at: null,
+          expires_at: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+        };
+
     const res = await backend
       .from('auditor_grants')
-      .update({ revoked_at: revoke ? new Date().toISOString() : null })
+      .update(patchPayload)
       .eq('id', grant.id)
       .select();
+
     addTrace(
       'PATCH',
       `/rest/auditor_grants?id=eq.${grant.id}`,
       'authenticated',
-      res.status ?? 200,
-      revoke ? 'REVOKED EuroCert EU Auditor access immediately in Postgres RLS' : 'RESTORED 72h EU Auditor access window'
+      res.status ?? (res.error ? 403 : 200),
+      res.error
+        ? `Grant update rejected: ${res.error.message}`
+        : revoke
+          ? 'REVOKED EuroCert EU Auditor access immediately in Postgres RLS'
+          : 'RESTORED & renewed 72h EU Auditor access window in Postgres RLS'
     );
-    await loadAllForCurrentSession(passportCode, activeRole);
+    await loadAllForCurrentSession(passportCode);
   }
 
   async function handleSearch(q: string) {
@@ -394,15 +473,18 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
     addTrace('POST', '/rest/rpc/search_passports_and_advisories', probe?.pg_current_user || 'anon', res.status ?? 200, `pg_trgm + FTS query="${q}"`);
     return (
       (res.data as {
-        passports: Array<{ passport_code: string; product_name: string; product_category: string; eu_dpp_deadline: string; score: number }>;
+        query: string;
+        passports: Array<{ passport_code: string; product_name: string; product_category: string; chemistry_spec: string | null; eu_dpp_deadline: string; cra_category: string }>;
         advisories: Array<{ cve_id: string; severity: string; cvss_score: number; affected_purl: string; cra_status: string; summary: string }>;
-      }) || { passports: [], advisories: [] }
+      }) || { query: q, passports: [], advisories: [] }
     );
   }
 
   const activeRoleMeta = DEMO_ROLES.find((r) => r.id === activeRole)!;
   const p = rollup?.passport;
   const r = rollup?.blind_rollup;
+  const hasActiveEnisaClock = Boolean(r?.earliest_enisa_24h_deadline);
+  const enisaClock = formatCountdown(r?.earliest_enisa_24h_deadline ?? null, nowMs);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -433,8 +515,9 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
               <select
                 aria-label="Select Product Passport"
                 value={passportCode}
+                disabled={refreshing || switchingRole}
                 onChange={(e) => void handlePassportSelect(e.target.value)}
-                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none disabled:opacity-50"
               >
                 {PASSPORT_LIST.map((item) => (
                   <option key={item.code} value={item.code}>
@@ -478,21 +561,21 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
                 <button
                   key={role.id}
                   type="button"
-                  disabled={switchingRole}
+                  disabled={switchingRole || refreshing}
                   onClick={() => void handleRoleSwitch(role.id)}
-                  className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-semibold transition ${
+                  className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-semibold transition disabled:opacity-50 ${
                     selected
-                      ? 'bg-blue-600 text-white shadow-xs'
-                      : 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-white'
-                  } disabled:opacity-50`}
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100'
+                  }`}
                 >
                   {role.shortLabel}
                 </button>
               );
             })}
             {(switchingRole || refreshing) && (
-              <span className="ml-auto inline-flex items-center gap-1 font-mono text-[11px] text-blue-600">
-                <RefreshCw className="h-3 w-3 animate-spin" /> Syncing JWT &amp; RLS...
+              <span className="ml-2 inline-flex items-center gap-1 font-mono text-[11px] text-blue-600">
+                <RefreshCw className="h-3 w-3 animate-spin" /> Syncing JWT &amp; PG17 RLS...
               </span>
             )}
           </div>
@@ -500,55 +583,62 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
-        {/* Active Trust Boundary Banner */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50/70 px-4 py-2.5 text-xs">
+        {authError && (
+          <div className="rounded-lg border border-red-300 bg-red-50 px-4 py-2.5 font-mono text-xs text-red-900">
+            {authError}
+          </div>
+        )}
+
+        {/* Active Role Context Banner */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs shadow-xs">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded bg-blue-600 px-2 py-0.5 font-mono text-[10.5px] font-bold text-white">
+            <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[10.5px] font-bold text-emerald-400">
               {activeRoleMeta.tierBadge}
             </span>
             <span className="font-semibold text-slate-900">{activeRoleMeta.orgName}</span>
-            <span className="text-slate-600">— {activeRoleMeta.summary}</span>
+            <span className="text-slate-400">·</span>
+            <span className="text-slate-600">{activeRoleMeta.summary}</span>
           </div>
-          <span className="font-mono text-[11px] font-semibold text-blue-900">
-            Trade Secrets: {activeRoleMeta.expectedSecrets}
+          <span className="font-mono text-[10.5px] text-slate-500">
+            Expected Trade Secrets: <strong className="text-slate-800">{activeRoleMeta.expectedSecrets}</strong>
           </span>
         </div>
 
-        {/* Hero Passport Summary + Scannable QR + Blind Compliance KPIs */}
+        {/* Public Digital Product Passport Hero + Blind Compliance KPIs */}
         {p && r && (
           <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
             <div className="flex flex-col justify-between gap-5 lg:flex-row">
-              <div className="flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-xs font-bold text-white">
+              <div className="flex-1 space-y-3">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                  <span className="rounded bg-slate-900 px-2 py-0.5 font-bold text-white">
                     {p.passport_code}
                   </span>
-                  <span className="rounded bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-800">
+                  <span className="rounded bg-blue-50 px-2 py-0.5 font-semibold text-blue-800 border border-blue-200">
                     {p.product_category}
                   </span>
-                  <span className="font-mono text-[11px] text-slate-500">
-                    GTIN {p.gtin} · {p.batch_lot}
+                  <span className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">
+                    {p.cra_category}
                   </span>
+                  <span className="text-slate-400">GTIN {p.gtin} · Lot {p.batch_lot}</span>
                 </div>
 
-                <h2 className="mt-2 text-xl font-bold tracking-tight text-slate-950">
-                  {p.product_name}
-                </h2>
-                <p className="mt-1 max-w-3xl text-xs leading-relaxed text-slate-600">
-                  {p.public_summary}
-                </p>
+                <div>
+                  <h2 className="text-xl font-bold tracking-tight text-slate-950">
+                    {p.product_name}
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-600 leading-relaxed">{p.public_summary}</p>
+                </div>
 
-                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 pt-1 sm:grid-cols-4">
                   <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
                     <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold uppercase text-slate-500">
                       <Layers className="h-3.5 w-3.5 text-slate-600" /> Blind Carbon Rollup
                     </div>
                     <div className="mt-1 font-mono text-lg font-bold text-slate-950">
-                      {Number(r.total_carbon_kg_co2e).toLocaleString()} <span className="text-xs font-normal text-slate-500">kg CO2e</span>
+                      {Number(r.total_carbon_kg_co2e).toLocaleString()} kg
                     </div>
                     <div className="font-mono text-[10.5px] text-slate-500">
-                      {r.carbon_per_kwh_kg ? `${r.carbon_per_kwh_kg} kg CO2e / kWh · ` : ''}
-                      {r.sealed_bom_nodes} sealed nodes
+                      {r.carbon_per_kwh_kg ? `${r.carbon_per_kwh_kg} kg CO2e/kWh` : `${r.sealed_bom_nodes} sealed nodes`}
                     </div>
                   </div>
 
@@ -561,18 +651,20 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
                         ? `Co ${r.recycled_cobalt_pct}% · Li ${r.recycled_lithium_pct}% · Ni ${r.recycled_nickel_pct}%`
                         : 'IoT CRA Hardware'}
                     </div>
-                    <div className="font-mono text-[10.5px] text-emerald-700">
+                    <div className={`font-mono text-[10.5px] ${r.meets_eu_2031_recycled_targets ? 'text-emerald-700' : 'text-slate-600'}`}>
                       {r.recycled_cobalt_pct !== null
-                        ? 'Meets EU 2023/1542 targets'
+                        ? r.meets_eu_2031_recycled_targets
+                          ? 'Meets EU 2031 min (16/6/6%)'
+                          : 'Reported share (2031 min: 16/6/6%)'
                         : `${r.verified_sbom_packages} verified SBOM pkgs`}
                     </div>
                   </div>
 
                   <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
                     <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold uppercase text-slate-500">
-                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" /> Attestation Chain
+                      <ShieldCheck className={`h-3.5 w-3.5 ${r.hash_chain_valid ? 'text-emerald-600' : 'text-red-600'}`} /> Attestation Chain
                     </div>
-                    <div className="mt-1 font-mono text-lg font-bold text-emerald-700">
+                    <div className={`mt-1 font-mono text-lg font-bold ${r.hash_chain_valid ? 'text-emerald-700' : 'text-red-700'}`}>
                       {r.hash_chain_valid ? 'SHA-256 VALID' : 'UNVERIFIED'}
                     </div>
                     <div className="font-mono text-[10.5px] text-slate-500 truncate">
@@ -582,13 +674,13 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
 
                   <div
                     className={`rounded-lg border p-3 ${
-                      r.open_critical_cves > 0
+                      hasActiveEnisaClock
                         ? 'border-red-300 bg-red-50'
                         : 'border-emerald-200 bg-emerald-50/60'
                     }`}
                   >
                     <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold uppercase text-slate-600">
-                      {r.open_critical_cves > 0 ? (
+                      {hasActiveEnisaClock ? (
                         <ShieldAlert className="h-3.5 w-3.5 text-red-600" />
                       ) : (
                         <Clock className="h-3.5 w-3.5 text-emerald-600" />
@@ -597,13 +689,13 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
                     </div>
                     <div
                       className={`mt-1 font-mono text-lg font-bold ${
-                        r.open_critical_cves > 0 ? 'text-red-700' : 'text-emerald-700'
+                        hasActiveEnisaClock ? 'text-red-700' : 'text-emerald-700'
                       }`}
                     >
-                      {r.open_critical_cves > 0 ? enisaClock : 'CLEAR'}
+                      {hasActiveEnisaClock ? enisaClock : 'CLEAR'}
                     </div>
                     <div className="font-mono text-[10.5px] text-slate-600">
-                      DPP Deadline: {p.eu_dpp_deadline} ({daysUntil(p.eu_dpp_deadline)}d)
+                      DPP Deadline: {p.eu_dpp_deadline} ({daysUntil(p.eu_dpp_deadline, nowMs)}d)
                     </div>
                   </div>
                 </div>
@@ -642,12 +734,18 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
         )}
 
         {/* Multi-Tier Blind BOM & Recursive CVE Blast-Radius Graph */}
-        <BomTopologyGraph blastRadius={blastRadius} activeRoleLabel={activeRoleMeta.label} />
+        <BomTopologyGraph
+          blastRadius={blastRadius}
+          activeRoleLabel={activeRoleMeta.label}
+          loadError={topologyError}
+        />
 
         {/* Role-Scoped Trade Secrets + CycloneDX SBOM Shredder + Auditor Control */}
         <SbomVaultPanel
           activeRole={activeRole}
           passportCode={passportCode}
+          passportId={p?.id}
+          nowMs={nowMs}
           tradeSecrets={tradeSecrets}
           sbomPackages={sbomPackages}
           auditorGrants={auditorGrants}
@@ -666,7 +764,7 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       </main>
 
       <footer className="mt-8 border-t border-slate-200 bg-white py-5 text-center font-mono text-[11px] text-slate-500">
-        TierZero · Built on AWS Amplify Gen 3 (Aurora PostgreSQL 17, Better Auth, PostgREST RLS, Scoped-IAM S3, AWS WAF) · Operating cost on Basic Tier: $0.00/mo
+        TierZero · Built on AWS Amplify Gen 3 (Aurora PostgreSQL 17, Better Auth, PostgREST RLS, Scoped-IAM S3) · Synthetic demo credentials for interactive judging
       </footer>
     </div>
   );

@@ -22,7 +22,7 @@ jobs:
       - run: npm run build
 
   postgres17-rls-invariants:
-    name: PostgreSQL 17 Migrations, JSON_TABLE & RLS Invariants
+    name: PostgreSQL 17 Migrations, JSON_TABLE, Hash Chain & RLS Invariants
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -64,7 +64,7 @@ jobs:
           done
 
           psql -h 127.0.0.1 -U postgres -d tierzero_ci -v ON_ERROR_STOP=1 << 'SQL'
-          -- 1. Assert 100% of public tables have RLS enabled
+          -- 1. Assert 100% of public tables have RLS enabled & private helpers revoked from anon
           do $$
           declare
             v_unprotected int;
@@ -77,33 +77,42 @@ jobs:
             if v_total < 9 or v_unprotected > 0 then
               raise exception 'RLS invariant failed: total=%, unprotected=%', v_total, v_unprotected;
             end if;
-            raise notice 'RLS_ALL_TABLES_PASS: %/% tables protected', v_total, v_total;
+            if has_function_privilege('anon', 'private.my_org_ids()', 'EXECUTE') then
+              raise exception 'ACL leak: anon can execute private.my_org_ids()';
+            end if;
+            if has_table_privilege('authenticated', 'public.bom_nodes', 'INSERT') then
+              raise exception 'ACL leak: authenticated can directly INSERT into bom_nodes';
+            end if;
+            raise notice 'RLS_AND_ACL_PASS: %/% tables protected', v_total, v_total;
           end $$;
 
-          -- 2. Seed minimal multi-tier test fixtures and verify PG17 JSON_TABLE + hash chain + RLS isolation
+          -- 2. Seed minimal multi-tier test fixtures
           insert into auth."user" (id, email, name) values
             ('u_oem', 'oem@test.example', 'OEM'),
             ('u_t2a', 't2a@test.example', 'T2A'),
-            ('u_t2b', 't2b@test.example', 'T2B');
+            ('u_t2b', 't2b@test.example', 'T2B'),
+            ('u_aud', 'aud@test.example', 'AUD');
           insert into public.organizations (slug, name, tier_level, tier_label, country_code, is_public_issuer) values
             ('oem', 'OEM Corp', 0, 'OEM', 'DE', true),
             ('t2a', 'Cell A', 2, 'T2', 'EE', false),
-            ('t2b', 'Cell B Rival', 2, 'T2', 'DE', false);
+            ('t2b', 'Cell B Rival', 2, 'T2', 'DE', false),
+            ('aud', 'EU Auditor', 9, 'Auditor', 'BE', false);
           insert into public.org_memberships (org_id, user_id, role_code, display_title) values
             (1, 'u_oem', 'admin', 'OEM'),
             (2, 'u_t2a', 'compliance', 'T2A'),
-            (3, 'u_t2b', 'compliance', 'T2B');
+            (3, 'u_t2b', 'compliance', 'T2B'),
+            (4, 'u_aud', 'auditor', 'Auditor');
           insert into public.product_passports (passport_code, product_name, product_category, gtin, batch_lot, issuer_org_id, battery_capacity_kwh, chemistry_spec, eu_dpp_deadline, cra_category, public_summary, is_published)
           values ('CI-DPP-1', 'CI EV Pack', 'EV_BATTERY', '0001', 'LOT1', 1, 80.0, 'NMC', '2027-02-18', 'Class I', 'CI test', true);
           insert into public.bom_nodes (passport_id, parent_node_id, ltree_path, tier_depth, component_code, component_name, component_kind, supplier_org_id, buyer_org_id, quantity_per_unit, is_public_component) values
             (1, null, 'p0', 0, 'PACK0', 'Pack', 'PACK', 1, null, 1, true),
-            (1, 1, 'p0.c2a', 2, 'CELLA', 'Cell A', 'CELL', 2, 1, 10, false),
-            (1, 1, 'p0.c2b', 2, 'CELLB', 'Cell B', 'CELL', 3, 1, 10, false);
+            (1, 1, 'p0.c2a', 2, 'CELLA', 'SecretCellAlpha', 'CELL', 2, 1, 10, false),
+            (1, 1, 'p0.c2b', 2, 'CELLB', 'SecretCellBeta', 'CELL', 3, 1, 10, false);
           insert into public.supplier_trade_secrets (bom_node_id, supplier_org_id, unit_cost_eur, internal_margin_pct, upstream_sub_supplier_name, proprietary_spec, contract_ref) values
             (2, 2, 20.0, 15.0, 'Secret Mine A', 'Formula A', 'REF-A'),
             (3, 3, 25.0, 22.0, 'Secret Mine B', 'Formula B', 'REF-B');
 
-          -- 3. Execute native PG17 JSON_TABLE SBOM ingestion as T2A and verify hash chain & cross-rival isolation
+          -- 3. Execute PG17 JSON_TABLE SBOM ingestion with duplicate PURL dedup + exact SHA match as T2A
           begin;
             set local role authenticated;
             select set_config('request.jwt.claim.sub', 'u_t2a', true);
@@ -111,6 +120,7 @@ jobs:
             declare
               v_sec_cnt int;
               v_res jsonb;
+              v_blast jsonb;
             begin
               select count(*) into v_sec_cnt from public.supplier_trade_secrets;
               if v_sec_cnt <> 1 then
@@ -118,35 +128,68 @@ jobs:
               end if;
               v_res := public.ingest_cyclonedx_sbom(
                 2,
-                '{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"bom-ref":"p1","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1","licenses":[{"license":{"id":"Apache-2.0"}}]}]}'::jsonb,
-                'ci/test.cdx.json'
+                '{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"bom-ref":"p1","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1","licenses":[{"license":{"id":"Apache-2.0"}}]},{"bom-ref":"p1-dup","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1"}]}'::jsonb,
+                'sboms/ci-dpp-1/cella-test.cdx.json',
+                repeat('a', 64)
               );
-              if (v_res->>'components_ingested')::int <> 1 then
+              if (v_res->>'components_ingested')::int <> 1 or (v_res->>'sbom_sha256') <> repeat('a', 64) then
                 raise exception 'PG17 JSON_TABLE failed: %', v_res;
+              end if;
+              -- Verify authenticated compute_cve_blast_radius succeeds (guards against P1-1 org_id regression)
+              v_blast := public.compute_cve_blast_radius('CI-DPP-1');
+              if (v_blast->>'found')::boolean is not true then
+                raise exception 'Authenticated compute_cve_blast_radius failed: %', v_blast;
               end if;
             end $$;
           commit;
 
-          -- 4. Verify OEM sees 0 trade secrets and anon probe works cleanly
+          -- 4. Verify T2B rival CANNOT self-issue an auditor grant (P0-1 regression guard)
+          begin;
+            set local role authenticated;
+            select set_config('request.jwt.claim.sub', 'u_t2b', true);
+            do $$
+            begin
+              begin
+                insert into public.auditor_grants (passport_id, granted_by_org_id, auditor_user_id, auditor_org_id, scope_label, expires_at)
+                values (1, 3, 'u_t2b', 3, 'SELF_ATTACK', now() + interval '1 hour');
+                raise exception 'P0-1 REGRESSION: Rival self-issued auditor_grant succeeded!';
+              exception when insufficient_privilege or foreign_key_violation then
+                raise notice 'P0_1_SELF_GRANT_BLOCKED_PASS';
+              end;
+            end $$;
+          commit;
+
+          -- 5. Verify OEM sees 0 trade secrets, authenticated blast_radius works, and anon sees ZERO private names
           begin;
             set local role authenticated;
             select set_config('request.jwt.claim.sub', 'u_oem', true);
             do $$
-            declare v_cnt int;
+            declare v_cnt int; v_blast jsonb;
             begin
               select count(*) into v_cnt from public.supplier_trade_secrets;
               if v_cnt <> 0 then raise exception 'OEM leaked % trade secrets!', v_cnt; end if;
+              v_blast := public.compute_cve_blast_radius('CI-DPP-1');
+              if (v_blast->>'found')::boolean is not true then
+                raise exception 'OEM blast_radius failed: %', v_blast;
+              end if;
             end $$;
           commit;
 
           begin;
             set local role anon;
             do $$
-            declare v_chain jsonb; v_probe jsonb;
+            declare v_chain jsonb; v_probe jsonb; v_blast jsonb;
             begin
               v_chain := public.verify_hash_chain('CI-DPP-1');
               if (v_chain->>'chain_valid')::boolean is not true then
                 raise exception 'Hash chain invalid: %', v_chain;
+              end if;
+              if v_chain::text like '%CELLA%' then
+                raise exception 'Anon verify_hash_chain leaked private component code: %', v_chain;
+              end if;
+              v_blast := public.compute_cve_blast_radius('CI-DPP-1');
+              if v_blast::text like '%SecretCellAlpha%' or v_blast::text like '%CELLA%' then
+                raise exception 'Anon compute_cve_blast_radius leaked private component: %', v_blast;
               end if;
               v_probe := public.rls_isolation_probe();
               if (v_probe->>'pg_current_user') <> 'anon' then
@@ -154,4 +197,20 @@ jobs:
               end if;
             end $$;
           commit;
+
+          -- 6. Verify verify_hash_chain genuinely detects tampered prev_hash (P0-6 regression guard)
+          begin;
+            alter table public.compliance_attestations disable trigger trg_block_attestation_mutation;
+            update public.compliance_attestations set prev_hash = 'TAMPERED' where id = 1;
+            alter table public.compliance_attestations enable trigger trg_block_attestation_mutation;
+            do $$
+            declare v_chain jsonb;
+            begin
+              v_chain := public.verify_hash_chain('CI-DPP-1');
+              if (v_chain->>'chain_valid')::boolean is not false then
+                raise exception 'Hash chain verifier failed to detect tampered prev_hash: %', v_chain;
+              end if;
+              raise notice 'HASH_CHAIN_TAMPER_DETECTION_PASS';
+            end $$;
+          rollback;
           SQL

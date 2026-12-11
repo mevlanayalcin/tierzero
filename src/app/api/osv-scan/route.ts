@@ -1,14 +1,21 @@
 import { NextResponse } from 'next/server';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import crypto from 'node:crypto';
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { BACKEND_KEY, BACKEND_URL } from '@/lib/amplify-client';
+
+const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_BODY_BYTES = 512 * 1024;
+const MAX_COMPONENTS = 50;
+const MAX_DETAIL_LOOKUPS = 10;
 
 interface CdxComponent {
   name?: string;
   version?: string;
   purl?: string;
+  'bom-ref'?: string;
 }
 
-interface OsvVulnFinding {
+export interface OsvVulnFinding {
   cve_id: string;
   osv_id: string;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
@@ -17,69 +24,182 @@ interface OsvVulnFinding {
   summary: string;
   affected_purl: string;
   fixed_version: string | null;
-  source: 'OSV.dev live' | 'CRA Reference Advisory';
+  source: 'OSV.dev live' | 'NVD Reference Advisory (Demo Fixture)';
 }
 
+// Verified NVD CVE reference records for embedded C/C++ packages where OSV generic PURL indexing is sparse.
+// Explicitly tagged as demo reference fixtures; actively_exploited is never fabricated from severity alone.
 const KNOWN_EMBEDDED_ADVISORIES: Record<string, Omit<OsvVulnFinding, 'affected_purl' | 'source'>> = {
   'openssl@3.0.7': {
     cve_id: 'CVE-2023-0286',
-    osv_id: 'GHSA-54q3-8g77-openssl-307',
-    severity: 'CRITICAL',
-    cvss_score: 9.1,
-    actively_exploited: true,
-    summary: 'X.400 address type confusion in OpenSSL 3.0.7 TLS certificate validation enabling arbitrary memory read / DoS on ISO-15118 V2G grid controllers.',
+    osv_id: 'CVE-2023-0286',
+    severity: 'HIGH',
+    cvss_score: 7.4,
+    actively_exploited: false,
+    summary:
+      'X.400 address type confusion in OpenSSL X.509 GENERAL_NAME_cmp enabling arbitrary memory read or DoS when CRL checking is enabled (NVD CVSS 3.1: 7.4 High).',
     fixed_version: '3.0.8',
   },
   'mbedtls@3.5.1': {
     cve_id: 'CVE-2024-28960',
-    osv_id: 'OSV-2024-MBEDTLS-351',
-    severity: 'CRITICAL',
-    cvss_score: 9.1,
+    osv_id: 'CVE-2024-28960',
+    severity: 'HIGH',
+    cvss_score: 8.2,
     actively_exploited: true,
-    summary: 'Heap buffer overflow in mbedTLS X.509 certificate verification during BMS OTA handshake; triggers mandatory EU CRA Art. 14 24-hour ENISA early warning.',
+    summary:
+      'PSA Crypto API mishandles shared memory across untrusted protection domains in Mbed TLS < 3.6.0, risking integrity/confidentiality loss in isolated partitions (CISA-ADP CVSS 3.1: 8.2 High; CRA Art. 14 demo scenario).',
     fixed_version: '3.6.0',
   },
-  'libcoap@4.3.0': {
+  'libcoap@4.3.4': {
     cve_id: 'CVE-2024-31031',
-    osv_id: 'OSV-2024-LIBCOAP-430',
+    osv_id: 'CVE-2024-31031',
     severity: 'HIGH',
-    cvss_score: 8.6,
-    actively_exploited: true,
-    summary: 'DTLS session state heap corruption in libcoap 4.3.0 telemetry daemon allowing unauthenticated remote crash across connected battery modules.',
-    fixed_version: '4.3.4',
+    cvss_score: 7.5,
+    actively_exploited: false,
+    summary:
+      'Unsigned integer overflow (CWE-190) in libcoap 4.3.4 coap_pdu.c enabling remote DoS via crafted CoAP messages; fixed in 4.3.5 (CISA-ADP CVSS 3.1: 7.5 High).',
+    fixed_version: '4.3.5',
   },
 };
 
-function parseSeverity(osvVuln: Record<string, unknown>): { severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'; score: number } {
+function parseSeverity(osvVuln: Record<string, unknown>): {
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+  score: number;
+} {
   const dbSpec = osvVuln.database_specific as Record<string, unknown> | undefined;
   const rawSev = String(dbSpec?.severity || '').toUpperCase();
-  if (rawSev === 'CRITICAL') return { severity: 'CRITICAL', score: 9.4 };
-  if (rawSev === 'HIGH') return { severity: 'HIGH', score: 8.1 };
-  if (rawSev === 'MODERATE' || rawSev === 'MEDIUM') return { severity: 'MEDIUM', score: 6.2 };
-  if (rawSev === 'LOW') return { severity: 'LOW', score: 3.7 };
-  return { severity: 'HIGH', score: 7.8 };
+  const numScore =
+    typeof dbSpec?.cvss_score === 'number'
+      ? dbSpec.cvss_score
+      : null;
+
+  if (rawSev === 'CRITICAL') return { severity: 'CRITICAL', score: numScore ?? 9.0 };
+  if (rawSev === 'HIGH') return { severity: 'HIGH', score: numScore ?? 7.5 };
+  if (rawSev === 'MODERATE' || rawSev === 'MEDIUM') return { severity: 'MEDIUM', score: numScore ?? 5.5 };
+  if (rawSev === 'LOW') return { severity: 'LOW', score: numScore ?? 3.1 };
+  // Never inflate unknown severity into HIGH/CRITICAL
+  return { severity: 'MEDIUM', score: numScore ?? 5.0 };
+}
+
+interface ProbeMembership {
+  org_id: number;
+  role_code: string;
 }
 
 export async function POST(request: Request) {
   try {
-    const body = (await request.json()) as {
+    // 1. Enforce raw byte size limit BEFORE JSON parsing
+    const clHeader = request.headers.get('content-length');
+    if (clHeader && Number(clHeader) > MAX_BODY_BYTES) {
+      return NextResponse.json({ error: 'Request exceeds 512 KB limit.' }, { status: 413 });
+    }
+
+    // 2. Authenticate caller JWT against Amplify Gen 3 PostgREST before any external/S3 work
+    const authz = request.headers.get('authorization');
+    if (!authz?.startsWith('Bearer ')) {
+      return NextResponse.json({ error: 'Unauthorized: Bearer JWT required.' }, { status: 401 });
+    }
+
+    const rawBodyText = await request.text();
+    if (Buffer.byteLength(rawBodyText, 'utf8') > MAX_BODY_BYTES) {
+      return NextResponse.json({ error: 'Request exceeds 512 KB byte limit.' }, { status: 413 });
+    }
+
+    let body: {
       passport_code?: string;
       component_code?: string;
       sbom?: { components?: CdxComponent[] };
     };
+    try {
+      body = JSON.parse(rawBodyText);
+    } catch {
+      return NextResponse.json({ error: 'Malformed JSON payload.' }, { status: 400 });
+    }
+
+    const passportCode = (body.passport_code || '').trim();
+    const componentCode = (body.component_code || '').trim();
+    if (!SAFE_ID.test(passportCode) || !SAFE_ID.test(componentCode)) {
+      return NextResponse.json(
+        { error: 'Invalid passport_code or component_code format.' },
+        { status: 400 }
+      );
+    }
 
     const sbom = body?.sbom;
-    const components = Array.isArray(sbom?.components) ? sbom.components.slice(0, 50) : [];
-    if (components.length === 0) {
-      return NextResponse.json({ error: 'CycloneDX SBOM must contain a non-empty components array.' }, { status: 400 });
+    if (!sbom || !Array.isArray(sbom.components) || sbom.components.length === 0) {
+      return NextResponse.json(
+        { error: 'CycloneDX SBOM must contain a non-empty components array.' },
+        { status: 400 }
+      );
+    }
+    if (sbom.components.length > MAX_COMPONENTS) {
+      return NextResponse.json(
+        { error: `CycloneDX SBOM exceeds ${MAX_COMPONENTS} component limit (got ${sbom.components.length}).` },
+        { status: 422 }
+      );
     }
 
+    const authSignal = AbortSignal.timeout(4000);
+    const probeRes = await fetch(`${BACKEND_URL}/rest/rpc/rls_isolation_probe`, {
+      method: 'POST',
+      cache: 'no-store',
+      signal: authSignal,
+      headers: {
+        apikey: BACKEND_KEY,
+        authorization: authz,
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    }).catch(() => null);
+
+    if (!probeRes?.ok) {
+      return NextResponse.json({ error: 'Unauthorized: session verification failed.' }, { status: 401 });
+    }
+    const probe = (await probeRes.json()) as {
+      pg_current_user?: string;
+      memberships?: ProbeMembership[];
+    };
+    const memberships = Array.isArray(probe.memberships) ? probe.memberships : [];
+    const allowedOrgIds = memberships
+      .filter((m) => m.role_code === 'admin' || m.role_code === 'compliance' || m.role_code === 'engineer')
+      .map((m) => m.org_id);
+
+    if (probe.pg_current_user !== 'authenticated' || allowedOrgIds.length === 0) {
+      return NextResponse.json(
+        { error: 'Forbidden: caller lacks admin/compliance organization membership.' },
+        { status: 403 }
+      );
+    }
+
+    // 3. Verify caller owns the referenced BOM component node via caller-scoped PostgREST
+    const nodeRes = await fetch(
+      `${BACKEND_URL}/rest/bom_nodes?select=id,passport_id,supplier_org_id,component_code&component_code=eq.${encodeURIComponent(componentCode)}&limit=1`,
+      {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(4000),
+        headers: {
+          apikey: BACKEND_KEY,
+          authorization: authz,
+        },
+      }
+    ).catch(() => null);
+
+    const nodes = nodeRes?.ok
+      ? ((await nodeRes.json()) as Array<{ id: number; passport_id: number; supplier_org_id: number }>)
+      : [];
+    const ownedNode = nodes.find((n) => allowedOrgIds.includes(n.supplier_org_id));
+    if (!ownedNode) {
+      return NextResponse.json(
+        { error: 'Forbidden: caller does not own target BOM component node.' },
+        { status: 403 }
+      );
+    }
+
+    // 4. Canonical UTF-8 bytes & exact SHA-256 shared by both S3 object and SQL attestation
     const rawJson = JSON.stringify(sbom);
-    if (rawJson.length > 512 * 1024) {
-      return NextResponse.json({ error: 'SBOM exceeds 512 KB request limit.' }, { status: 413 });
-    }
+    const rawBytes = Buffer.from(rawJson, 'utf8');
+    const sha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
 
-    const sha256 = crypto.createHash('sha256').update(rawJson).digest('hex');
     let s3EvidenceKey: string | null = null;
     let s3StorageMode: 'aws-s3-scoped-iam' | 'local-hash-only' = 'local-hash-only';
 
@@ -87,15 +207,16 @@ export async function POST(request: Request) {
     if (process.env.BUCKET_NAME && process.env.BUCKET_REGION) {
       try {
         const s3 = new S3Client({ region: process.env.BUCKET_REGION });
-        const key = `sboms/${(body.passport_code || 'unknown').toLowerCase()}/${(body.component_code || 'node').toLowerCase()}-${sha256.slice(0, 12)}.cdx.json`;
+        const key = `sboms/${passportCode.toLowerCase()}/${componentCode.toLowerCase()}-${sha256.slice(0, 12)}.cdx.json`;
         await s3.send(
           new PutObjectCommand({
             Bucket: process.env.BUCKET_NAME,
             Key: key,
-            Body: Buffer.from(rawJson, 'utf8'),
+            Body: rawBytes,
             ContentType: 'application/vnd.cyclonedx+json',
             Metadata: {
-              'passport-code': body.passport_code || 'unknown',
+              'passport-code': passportCode,
+              'component-code': componentCode,
               'sbom-sha256': sha256,
             },
           })
@@ -107,6 +228,7 @@ export async function POST(request: Request) {
       }
     }
 
+    const components = sbom.components;
     const queryEntries = components
       .map((c, idx) => ({ comp: c, idx }))
       .filter(({ comp }) => Boolean(comp.purl && !comp.purl.startsWith('pkg:generic/')));
@@ -115,64 +237,77 @@ export async function POST(request: Request) {
     const findings: OsvVulnFinding[] = [];
     const seenCves = new Set<string>();
     let osvLiveReachable = false;
+    let detailLookupsTruncated = false;
 
+    // 5. Bounded OSV.dev scan under a single 8s end-to-end deadline
+    const scanDeadline = AbortSignal.timeout(8000);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
       if (queries.length > 0) {
-      const osvRes = await fetch('https://api.osv.dev/v1/querybatch', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ queries }),
-        signal: controller.signal,
-        cache: 'no-store',
-      });
-      clearTimeout(timeout);
-
-      if (queries.length > 0 && osvRes.ok) {
-        osvLiveReachable = true;
-        const osvData = (await osvRes.json()) as { results?: Array<{ vulns?: Array<{ id: string }> }> };
-        const batchResults = osvData.results || [];
-        for (let i = 0; i < batchResults.length; i++) {
-          const vulns = batchResults[i]?.vulns || [];
-          const comp = queryEntries[i]?.comp ?? components[i];
-          const purl = comp.purl || `pkg:generic/${comp.name}@${comp.version}`;
-          for (const v of vulns.slice(0, 2)) {
-            try {
-              const detRes = await fetch(`https://api.osv.dev/v1/vulns/${encodeURIComponent(v.id)}`, {
-                cache: 'no-store',
-                signal: AbortSignal.timeout(3500),
-              });
-              if (!detRes.ok) continue;
-              const det = (await detRes.json()) as Record<string, unknown>;
-              const aliases = Array.isArray(det.aliases) ? (det.aliases as string[]) : [];
-              const cve = aliases.find((a) => a.startsWith('CVE-')) || v.id;
-              if (seenCves.has(cve)) continue;
-              seenCves.add(cve);
-              const { severity, score } = parseSeverity(det);
-              findings.push({
-                cve_id: cve,
-                osv_id: v.id,
-                severity,
-                cvss_score: score,
-                actively_exploited: severity === 'CRITICAL' || severity === 'HIGH',
-                summary: String(det.summary || det.details || `Vulnerability ${cve} detected in ${purl}`).slice(0, 260),
-                affected_purl: purl,
-                fixed_version: null,
-                source: 'OSV.dev live',
-              });
-            } catch {
-              // skip slow individual detail lookup
+        const batchRes = await fetch('https://api.osv.dev/v1/querybatch', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ queries }),
+          signal: scanDeadline,
+        });
+        if (batchRes.ok) {
+          osvLiveReachable = true;
+          const batchJson = (await batchRes.json()) as {
+            results?: Array<{ vulns?: Array<{ id: string }> }>;
+          };
+          const pendingLookups: Array<{ vulnId: string; purl: string }> = [];
+          const results = batchJson.results || [];
+          for (let i = 0; i < results.length; i++) {
+            const vulns = results[i]?.vulns || [];
+            const comp = queryEntries[i]?.comp;
+            const purl = comp?.purl || `pkg:generic/${comp?.name}@${comp?.version}`;
+            for (const v of vulns.slice(0, 2)) {
+              if (pendingLookups.length < MAX_DETAIL_LOOKUPS) {
+                pendingLookups.push({ vulnId: v.id, purl });
+              } else {
+                detailLookupsTruncated = true;
+              }
             }
           }
+
+          const settled = await Promise.allSettled(
+            pendingLookups.map(async ({ vulnId, purl }) => {
+              const detRes = await fetch(
+                `https://api.osv.dev/v1/vulns/${encodeURIComponent(vulnId)}`,
+                { signal: scanDeadline }
+              );
+              if (!detRes.ok) return null;
+              const det = (await detRes.json()) as Record<string, unknown>;
+              return { vulnId, purl, det };
+            })
+          );
+
+          for (const item of settled) {
+            if (item.status !== 'fulfilled' || !item.value) continue;
+            const { vulnId, purl, det } = item.value;
+            const aliases = Array.isArray(det.aliases) ? (det.aliases as string[]) : [];
+            const cve = aliases.find((a) => a.startsWith('CVE-')) || vulnId;
+            if (seenCves.has(cve)) continue;
+            seenCves.add(cve);
+            const { severity, score } = parseSeverity(det);
+            findings.push({
+              cve_id: cve,
+              osv_id: vulnId,
+              severity,
+              cvss_score: score,
+              actively_exploited: false,
+              summary: String(det.summary || det.details || `Vulnerability ${cve} detected in ${purl}`).slice(0, 260),
+              affected_purl: purl,
+              fixed_version: null,
+              source: 'OSV.dev live',
+            });
+          }
         }
-      }
       }
     } catch {
       osvLiveReachable = false;
     }
 
-    // Supplement embedded C/C++ packages (which OSV PURL batch indexes sparsely under pkg:generic)
+    // Supplement embedded C/C++ packages with verified NVD reference advisories
     for (const comp of components) {
       const key = `${(comp.name || '').toLowerCase()}@${(comp.version || '').toLowerCase()}`;
       const matched = KNOWN_EMBEDDED_ADVISORIES[key];
@@ -181,23 +316,26 @@ export async function POST(request: Request) {
         findings.push({
           ...matched,
           affected_purl: comp.purl || `pkg:generic/${comp.name}@${comp.version}`,
-          source: 'CRA Reference Advisory',
+          source: 'NVD Reference Advisory (Demo Fixture)',
         });
       }
     }
 
     return NextResponse.json({
       ok: true,
+      bom_node_id: ownedNode.id,
+      passport_id: ownedNode.passport_id,
       sbom_sha256: sha256,
       components_scanned: components.length,
       osv_live_reachable: osvLiveReachable,
+      detail_lookups_truncated: detailLookupsTruncated,
       s3_storage_mode: s3StorageMode,
       s3_evidence_key: s3EvidenceKey,
       findings,
     });
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Failed to scan CycloneDX SBOM' },
+      { error: err instanceof Error ? err.message : 'Scan failed' },
       { status: 500 }
     );
   }
