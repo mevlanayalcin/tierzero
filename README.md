@@ -4,6 +4,8 @@ Built on **AWS Amplify Gen 3** (Aurora PostgreSQL 17, Better Auth, PostgREST Dat
 
 - **Live Deployment:** https://tierzero.amplify.app
 - **Public QR Passport Example:** https://tierzero.amplify.app/passport/EU-BAT-2027-NX840
+- **Demo Video (2:52, 1080p60):** https://youtu.be/WU7RXfakKdo
+- **AWS Builder Center Submission (`#commercial-potential`):** https://builder.aws.com/project/3NLBtNy1y7a1lzr3ZAyy03SunRM/tierzero-blind-multi-tier-eu-digital-product-passport-and-cra-vault-on-aws-amplify-gen-3
 
 ## The Problem
 
