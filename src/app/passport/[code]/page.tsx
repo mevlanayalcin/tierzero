@@ -153,7 +153,7 @@ export default async function PublicPassportPage({
                       {imp.cve_id} · {imp.severity} (CVSS {imp.cvss_score})
                     </span>
                     <span className="text-red-700">
-                      ENISA 24h Cutoff: {new Date(imp.enisa_24h_deadline_at).toUTCString()}
+                      ENISA 24h Cutoff: {imp.enisa_24h_deadline_at ? new Date(imp.enisa_24h_deadline_at).toUTCString() : 'N/A'}
                     </span>
                   </div>
                   <p className="mt-1.5 text-slate-700">{imp.summary}</p>

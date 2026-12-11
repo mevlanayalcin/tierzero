@@ -1,17 +1,13 @@
 import { NextResponse } from 'next/server';
 import crypto from 'node:crypto';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { createClient } from '@aws-amplifygen3/backend-client-js';
 import { BACKEND_KEY, BACKEND_URL } from '@/lib/amplify-client';
 
 const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_COMPONENTS = 50;
 const MAX_DETAIL_LOOKUPS = 10;
-const RATE_WINDOW_MS = 5 * 60 * 1000;
-const RATE_MAX_REQ = 15;
-
-// Per-instance memory throttle protecting S3 & OSV upstream against public demo credential bursts
-const userScanWindow = new Map<string, number[]>();
 
 interface CdxComponent {
   name?: string;
@@ -82,18 +78,6 @@ function parseSeverity(osvVuln: Record<string, unknown>): {
   return { severity: 'MEDIUM', score: numScore ?? 5.0 };
 }
 
-function checkRateLimit(uid: string): boolean {
-  const now = Date.now();
-  const prev = (userScanWindow.get(uid) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
-  if (prev.length >= RATE_MAX_REQ) {
-    userScanWindow.set(uid, prev);
-    return false;
-  }
-  prev.push(now);
-  userScanWindow.set(uid, prev);
-  return true;
-}
-
 interface ProbeMembership {
   org_id: number;
   role_code: string;
@@ -120,7 +104,6 @@ export async function POST(request: Request) {
       passport_code?: string;
       component_code?: string;
       sbom?: { components?: CdxComponent[] };
-      ingest?: boolean;
     };
     try {
       body = JSON.parse(rawBodyText);
@@ -178,14 +161,7 @@ export async function POST(request: Request) {
       );
     }
 
-    if (!checkRateLimit(probe.auth_uid)) {
-      return NextResponse.json(
-        { error: 'Rate limit exceeded: max 15 SBOM scans per 5 minutes.' },
-        { status: 429 }
-      );
-    }
-
-    // 2. Verify caller owns the BOM node AND that the node belongs to the declared passport_code (closes B2)
+    // 2. Verify caller owns the BOM node AND that the node belongs to the declared passport_code
     const [nodeRes, ppRes] = await Promise.all([
       fetch(
         `${BACKEND_URL}/rest/bom_nodes?select=id,passport_id,supplier_org_id,component_code&component_code=eq.${encodeURIComponent(componentCode)}&limit=5`,
@@ -226,18 +202,45 @@ export async function POST(request: Request) {
       );
     }
 
-    // 3. Deterministic canonical UTF-8 bytes & exact SHA-256 shared across S3 object and SQL attestation
+    // 3. Reserve durable cross-instance PostgreSQL quota slot BEFORE any S3 write or OSV call
+    const quotaRes = await fetch(`${BACKEND_URL}/rest/rpc/reserve_sbom_scan_slot`, {
+      method: 'POST',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(4000),
+      headers: {
+        apikey: BACKEND_KEY,
+        authorization: authz,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ p_bom_node_id: ownedNode.id }),
+    });
+    const quotaData = await quotaRes.json().catch(() => ({}));
+    if (!quotaRes.ok) {
+      const isLimit = String(quotaData?.message || '').includes('rate limit') || quotaData?.code === 'P0001';
+      return NextResponse.json(
+        { error: quotaData?.message || 'Quota reservation rejected.' },
+        { status: isLimit ? 429 : quotaRes.status }
+      );
+    }
+
+    // 4. Deterministic canonical UTF-8 bytes & exact SHA-256 shared across S3 object and SigV4-sealed attestation
     const rawJson = JSON.stringify(sbom);
     const rawBytes = Buffer.from(rawJson, 'utf8');
     const sha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
 
     let s3EvidenceKey: string | null = null;
     let s3StorageMode: 'aws-s3-scoped-iam' | 'local-hash-only' = 'local-hash-only';
+    let ingestion: {
+      components_ingested: number;
+      stale_packages_pruned: number;
+      attestation_record_hash: string;
+      seal_authority: string;
+    };
 
     if (process.env.BUCKET_NAME && process.env.BUCKET_REGION) {
+      const s3 = new S3Client({ region: process.env.BUCKET_REGION });
+      const key = `sboms/${targetPassport.passport_code.toLowerCase()}/${componentCode.toLowerCase()}-${sha256.slice(0, 12)}.cdx.json`;
       try {
-        const s3 = new S3Client({ region: process.env.BUCKET_REGION });
-        const key = `sboms/${targetPassport.passport_code.toLowerCase()}/${componentCode.toLowerCase()}-${sha256.slice(0, 12)}.cdx.json`;
         await s3.send(
           new PutObjectCommand({
             Bucket: process.env.BUCKET_NAME,
@@ -259,16 +262,33 @@ export async function POST(request: Request) {
           { status: 502 }
         );
       }
-    }
 
-    // 4. Server-owned SQL attestation seal: invoke ingest_cyclonedx_sbom with caller JWT and verified S3 key + SHA-256
-    let ingestion: {
-      components_ingested: number;
-      stale_packages_pruned: number;
-      attestation_record_hash: string;
-    } | null = null;
-
-    if (body.ingest !== false) {
+      // 5a. Seal verified S3 archive exclusively via AWS IAM SigV4 service_role (unforgeable by authenticated role!)
+      const serviceBackend = createClient(BACKEND_URL, {
+        awsCredentialsProvider: () => s3.config.credentials(),
+      });
+      const sealRes = await serviceBackend.rpc('seal_verified_s3_sbom', {
+        p_bom_node_id: ownedNode.id,
+        p_actor_uid: probe.auth_uid,
+        p_sbom: sbom,
+        p_s3_key: s3EvidenceKey,
+        p_uploaded_sha256: sha256,
+      });
+      if (sealRes.error || !sealRes.data) {
+        return NextResponse.json(
+          { error: sealRes.error?.message || 'SigV4 service_role attestation sealing failed.' },
+          { status: 502 }
+        );
+      }
+      const sd = sealRes.data as Record<string, unknown>;
+      ingestion = {
+        components_ingested: Number(sd.components_ingested ?? 0),
+        stale_packages_pruned: Number(sd.stale_packages_pruned ?? 0),
+        attestation_record_hash: String(sd.attestation_record_hash || ''),
+        seal_authority: String(sd.seal_authority || 'aws-sigv4-service-role'),
+      };
+    } else {
+      // 5b. Local development without S3 bucket: hash-only attestation (s3_evidence_key strictly null)
       const ingestRes = await fetch(`${BACKEND_URL}/rest/rpc/ingest_cyclonedx_sbom`, {
         method: 'POST',
         cache: 'no-store',
@@ -281,14 +301,12 @@ export async function POST(request: Request) {
         body: JSON.stringify({
           p_bom_node_id: ownedNode.id,
           p_sbom: sbom,
-          p_s3_key: s3EvidenceKey,
-          p_expected_sha256: sha256,
         }),
       });
       const ingestData = await ingestRes.json().catch(() => ({}));
       if (!ingestRes.ok || !ingestData?.ok) {
         return NextResponse.json(
-          { error: ingestData?.message || 'PostgreSQL SBOM ingestion & attestation sealing failed.' },
+          { error: ingestData?.message || 'PostgreSQL SBOM ingestion failed.' },
           { status: ingestRes.status >= 400 ? ingestRes.status : 500 }
         );
       }
@@ -296,10 +314,11 @@ export async function POST(request: Request) {
         components_ingested: Number(ingestData.components_ingested ?? 0),
         stale_packages_pruned: Number(ingestData.stale_packages_pruned ?? 0),
         attestation_record_hash: String(ingestData.attestation_record_hash || ''),
+        seal_authority: 'authenticated-hash-only',
       };
     }
 
-    // 5. Bounded OSV.dev scan under a single 8s end-to-end deadline
+    // 6. Bounded OSV.dev scan under a single 8s end-to-end deadline
     const components = sbom.components;
     const queryEntries = components
       .map((c, idx) => ({ comp: c, idx }))
@@ -396,6 +415,7 @@ export async function POST(request: Request) {
       bom_node_id: ownedNode.id,
       passport_id: ownedNode.passport_id,
       passport_code: targetPassport.passport_code,
+      quota_used: quotaData.used_in_window ?? null,
       sbom_sha256: sha256,
       components_scanned: components.length,
       osv_live_reachable: osvLiveReachable,

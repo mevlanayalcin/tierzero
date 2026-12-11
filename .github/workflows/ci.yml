@@ -50,11 +50,12 @@ jobs:
           alter database tierzero_ci set search_path to public, extensions;
           create role anon nologin;
           create role authenticated nologin;
+          create role service_role nologin;
           create table auth."user" (id text primary key, email text, name text);
           create or replace function auth.uid() returns text language sql stable as $$
             select nullif(current_setting('request.jwt.claim.sub', true), '')
           $$;
-          grant usage on schema public, extensions, auth to anon, authenticated;
+          grant usage on schema public, extensions, auth to anon, authenticated, service_role;
           grant execute on function auth.uid() to anon, authenticated;
           SQL
 
@@ -82,6 +83,9 @@ jobs:
             end if;
             if has_table_privilege('anon', 'public.vulnerability_alerts', 'SELECT') then
               raise exception 'ACL leak: anon still has direct SELECT on vulnerability_alerts';
+            end if;
+            if has_function_privilege('authenticated', 'public.seal_verified_s3_sbom(bigint, text, jsonb, text, text)', 'EXECUTE') then
+              raise exception 'ACL leak: authenticated can execute service_role seal_verified_s3_sbom';
             end if;
             if has_table_privilege('authenticated', 'public.bom_nodes', 'INSERT') then
               raise exception 'ACL leak: authenticated can directly INSERT into bom_nodes';
@@ -129,13 +133,29 @@ jobs:
               if v_sec_cnt <> 1 then
                 raise exception 'Horizontal RLS leak: T2A saw % secret rows (expected 1)', v_sec_cnt;
               end if;
+              -- Reserve durable cross-instance quota slot
+              v_res := public.reserve_sbom_scan_slot(2);
+              if (v_res->>'ok')::boolean is not true then
+                raise exception 'Durable quota reservation failed: %', v_res;
+              end if;
+              -- Verify authenticated CANNOT forge S3 archive key via direct ingest_cyclonedx_sbom
+              begin
+                perform public.ingest_cyclonedx_sbom(
+                  2,
+                  '{"bomFormat":"CycloneDX","components":[{"name":"mbedtls","version":"3.5.1"}]}'::jsonb,
+                  'sboms/ci-dpp-1/cella-aaaaaaaaaaaa.cdx.json',
+                  repeat('a', 64)
+                );
+                raise exception 'PROVENANCE REGRESSION: authenticated forged S3 archive key!';
+              exception when insufficient_privilege then
+                raise notice 'S3_PROVENANCE_LOCK_PASS';
+              end;
+              -- Hash-only direct ingest with duplicate PURL deduplication succeeds cleanly
               v_res := public.ingest_cyclonedx_sbom(
                 2,
-                '{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"bom-ref":"p1","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1","licenses":[{"license":{"id":"Apache-2.0"}}]},{"bom-ref":"p1-dup","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1"}]}'::jsonb,
-                'sboms/ci-dpp-1/cella-aaaaaaaaaaaa.cdx.json',
-                repeat('a', 64)
+                '{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"bom-ref":"p1","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1","licenses":[{"license":{"id":"Apache-2.0"}}]},{"bom-ref":"p1-dup","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1"}]}'::jsonb
               );
-              if (v_res->>'components_ingested')::int <> 1 or (v_res->>'sbom_sha256') <> repeat('a', 64) then
+              if (v_res->>'components_ingested')::int <> 1 or (v_res->>'s3_evidence_key') is not null then
                 raise exception 'PG17 JSON_TABLE failed: %', v_res;
               end if;
               -- Verify authenticated compute_cve_blast_radius succeeds (guards against P1-1 org_id regression)

@@ -59,7 +59,7 @@ async function test(name, fn) {
 }
 
 async function main() {
-  console.log(`\n=== TierZero 24-Point Adversarial RLS & PG17 Security Suite (${ENDPOINT}) ===\n`);
+  console.log(`\n=== TierZero 25-Point Adversarial RLS, SigV4 Provenance & PG17 Security Suite (${ENDPOINT}) ===\n`);
 
   const jwts = {
     oem: await loginJwt('oem@nordvolt-mobility.example'),
@@ -460,6 +460,7 @@ async function main() {
     assert.equal(hJson.s3_evidence_key, `sboms/eu-bat-2027-nx840/hl-bms-rtos-42-${expectedSha.slice(0, 12)}.cdx.json`);
     assert.equal(hJson.ingestion?.components_ingested, 5);
     assert.ok(hJson.ingestion?.attestation_record_hash?.length === 64);
+    assert.equal(hJson.ingestion?.seal_authority, 'aws-sigv4-service-role');
 
     // Independently verify the sealed attestation hash exists in the verified hash chain AND references the S3 object
     const chain = await pgRest('/rpc/verify_hash_chain', { method: 'POST', body: { p_passport_code: 'EU-BAT-2027-NX840' } });
@@ -472,6 +473,33 @@ async function main() {
     const attRow = await pgRest(`/compliance_attestations?select=s3_evidence_key,record_hash&record_hash=eq.${hJson.ingestion.attestation_record_hash}`, { jwt: jwts.t3Bms });
     assert.equal(attRow.data.length, 1);
     assert.equal(attRow.data[0].s3_evidence_key, hJson.s3_evidence_key);
+  });
+
+  await test('25. Provenance lock: owning Tier-3 Helios CANNOT forge S3 archive key via direct RPC or call service_role seal_verified_s3_sbom (403)', async () => {
+    const forgedKey = await pgRest('/rpc/ingest_cyclonedx_sbom', {
+      jwt: jwts.t3Bms,
+      method: 'POST',
+      body: {
+        p_bom_node_id: 5,
+        p_sbom: { bomFormat: 'CycloneDX', components: [{ name: 'mbedtls', version: '3.5.1' }] },
+        p_s3_key: 'sboms/eu-bat-2027-nx840/hl-bms-rtos-42-aaaaaaaaaaaa.cdx.json',
+        p_expected_sha256: 'a'.repeat(64),
+      },
+    });
+    assert.equal(forgedKey.status, 403, `Expected 403 blocking direct S3 key forgery, got ${forgedKey.status}: ${forgedKey.rawText}`);
+
+    const directSeal = await pgRest('/rpc/seal_verified_s3_sbom', {
+      jwt: jwts.t3Bms,
+      method: 'POST',
+      body: {
+        p_bom_node_id: 5,
+        p_actor_uid: 'fake',
+        p_sbom: { bomFormat: 'CycloneDX', components: [{ name: 'mbedtls', version: '3.5.1' }] },
+        p_s3_key: 'sboms/eu-bat-2027-nx840/hl-bms-rtos-42-aaaaaaaaaaaa.cdx.json',
+        p_uploaded_sha256: 'a'.repeat(64),
+      },
+    });
+    assert.equal(directSeal.status, 403, `Expected 403 blocking authenticated call to service_role RPC, got ${directSeal.status}: ${directSeal.rawText}`);
   });
 
   console.log(`\n=== RESULT: ${passed}/${passed + failed} PASSED (${failed} FAILED) ===\n`);
