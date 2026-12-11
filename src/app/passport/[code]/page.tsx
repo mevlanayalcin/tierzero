@@ -129,7 +129,7 @@ export default async function PublicPassportPage({
             </div>
             <div>
               <dt className="font-mono text-slate-500">pgcrypto Chain Head</dt>
-              <dd className="mt-1 font-mono text-[11px] font-semibold text-emerald-700 truncate">
+              <dd className={`mt-1 font-mono text-[11px] font-semibold truncate ${r.hash_chain_valid ? 'text-emerald-700' : 'text-red-700'}`}>
                 {r.latest_chain_hash ? `${r.latest_chain_hash.slice(0, 18)}...` : 'N/A'}
               </dd>
             </div>
@@ -165,7 +165,7 @@ export default async function PublicPassportPage({
             </div>
           ) : (
             <p className="mt-2 text-xs text-emerald-700 font-medium">
-              No active EU CRA vulnerabilities propagated to this passport.
+              No publicly disclosed active EU CRA advisories propagated to this passport.
             </p>
           )}
         </section>

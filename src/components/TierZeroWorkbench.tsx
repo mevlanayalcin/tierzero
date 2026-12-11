@@ -244,13 +244,16 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
   }, []);
 
   async function handleRoleSwitch(targetId: DemoRoleId) {
+    reqGenRef.current++;
     setSwitchingRole(true);
     setAuthError(null);
-    // Immediately wipe sensitive browser state before changing identity
+    // Immediately invalidate in-flight loads & wipe sensitive browser state before changing identity
     setTradeSecrets([]);
     setSbomPackages([]);
     setAuditorGrants([]);
     setBlastRadius(null);
+    setHashChain(null);
+    setProbe(null);
 
     const backend = getBrowserBackend();
     const roleDef = DEMO_ROLES.find((r) => r.id === targetId)!;
@@ -358,7 +361,8 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       return 'Error: Active Better Auth JWT required to authorize SBOM scan and S3 evidence archival.';
     }
 
-    // Step 1: Authenticated server route for live OSV.dev CVE scan + scoped-IAM S3 archive
+    // Step 1: Authenticated server route performs passport-node verification, S3 archive,
+    // PG17 JSON_TABLE shredding + SHA-256 attestation sealing, and live OSV.dev scan atomically.
     const scanRes = await fetch('/api/osv-scan', {
       method: 'POST',
       headers: {
@@ -372,39 +376,26 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
       }),
     });
     const scanData = await scanRes.json();
-    if (!scanRes.ok) {
-      return `Error: ${scanData.error || 'OSV scan failed'}`;
+    if (!scanRes.ok || !scanData?.ingestion) {
+      addTrace('POST', '/api/osv-scan', 'authenticated', scanRes.status, scanData?.error || 'SBOM scan/seal failed');
+      return `Error: ${scanData?.error || 'OSV scan and attestation sealing failed'}`;
     }
 
-    // Step 2: Shred CycloneDX 1.5 JSON natively inside PostgreSQL 17 via JSON_TABLE RPC
-    // Pass exact uploaded-byte SHA-256 and real S3 key (or null if S3 is not configured — never fabricate!)
-    const rpcRes = await backend.rpc('ingest_cyclonedx_sbom', {
-      p_bom_node_id: targetNode.id,
-      p_sbom: sbomObj,
-      p_s3_key: scanData.s3_evidence_key ?? null,
-      p_expected_sha256: scanData.sbom_sha256,
-    });
-
-    if (rpcRes.error) {
-      addTrace('POST', '/rest/rpc/ingest_cyclonedx_sbom', 'authenticated', rpcRes.status ?? 403, rpcRes.error.message);
-      return `Error: ${rpcRes.error.message}`;
-    }
-
-    const ingested = rpcRes.data as {
+    const ingested = scanData.ingestion as {
       components_ingested: number;
       stale_packages_pruned?: number;
       attestation_record_hash: string;
     };
     addTrace(
       'POST',
-      '/rest/rpc/ingest_cyclonedx_sbom',
+      '/api/osv-scan -> /rest/rpc/ingest_cyclonedx_sbom',
       'authenticated',
       200,
       `PG17 JSON_TABLE shredded ${ingested.components_ingested} pkgs (pruned ${ingested.stale_packages_pruned ?? 0}) · s3=${scanData.s3_storage_mode} · sha256=${ingested.attestation_record_hash.slice(0, 12)}`
     );
 
-    // Step 3: Insert new vulnerability findings (DB trigger va_clock_guard enforces server-side 24h deadline & preserves existing status)
-    let alertsCreated = 0;
+    // Step 2: Insert newly detected vulnerability findings (DB trigger va_clock_guard assigns server-side 24h deadline & preserves existing status)
+    let alertsProcessed = 0;
     if (Array.isArray(scanData.findings)) {
       for (const f of scanData.findings) {
         const ins = await backend.from('vulnerability_alerts').upsert(
@@ -419,12 +410,12 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
             summary: f.summary,
             affected_purl: f.affected_purl,
             fixed_version: f.fixed_version,
-            cra_status: 'OPEN_24H_CLOCK',
+            cra_status: f.actively_exploited ? 'OPEN_24H_CLOCK' : 'TRIAGING',
             is_public_advisory: Boolean(f.actively_exploited),
           },
           { onConflict: 'bom_node_id,cve_id', ignoreDuplicates: true }
         );
-        if (!ins.error) alertsCreated++;
+        if (!ins.error) alertsProcessed++;
       }
     }
 
@@ -432,15 +423,14 @@ export function TierZeroWorkbench({ initial }: { initial: InitialData }) {
     const s3Label = scanData.s3_evidence_key
       ? `S3 Scoped-IAM archived (${scanData.s3_evidence_key})`
       : 'Hash-only mode (no S3 bucket configured)';
-    return `PG17 JSON_TABLE shredded ${ingested.components_ingested} components · ${s3Label} · Hash chain sealed (${ingested.attestation_record_hash.slice(0, 14)}...) · ${scanData.osv_live_reachable ? 'OSV.dev live' : 'NVD ref'} recorded ${alertsCreated} CVE(s).`;
+    return `Server-sealed ${ingested.components_ingested} components · ${s3Label} · Hash chain (${ingested.attestation_record_hash.slice(0, 14)}...) · ${scanData.osv_live_reachable ? 'OSV.dev live' : 'NVD ref'} evaluated ${alertsProcessed} finding(s).`;
   }
 
   async function handleToggleAuditorGrant(revoke: boolean) {
     const backend = getBrowserBackend();
     const currentPassportId = rollup?.passport?.id;
-    const grant = currentPassportId
-      ? auditorGrants.find((g) => g.passport_id === currentPassportId)
-      : auditorGrants[0];
+    if (!currentPassportId) return;
+    const grant = auditorGrants.find((g) => g.passport_id === currentPassportId);
     if (!grant) return;
 
     const patchPayload = revoke

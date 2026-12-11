@@ -31,10 +31,17 @@ export function BomTopologyGraph({ blastRadius, activeRoleLabel, loadError }: Pr
     );
   }
 
-  if (!blastRadius?.found) {
+  if (!blastRadius) {
     return (
       <div className="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-500">
         Loading BOM supply-chain topology from PostgreSQL 17...
+      </div>
+    );
+  }
+  if (!blastRadius.found) {
+    return (
+      <div className="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-600">
+        Passport supply-chain topology not found.
       </div>
     );
   }

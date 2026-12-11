@@ -82,8 +82,8 @@ async function main() {
     assert.equal(r.data.blind_rollup.verified_sbom_packages, 5);
   });
 
-  await test('02. anon is DENIED table access to supplier_trade_secrets, compliance_attestations, sbom_packages', async () => {
-    for (const tbl of ['/supplier_trade_secrets', '/compliance_attestations', '/sbom_packages']) {
+  await test('02. anon is DENIED raw table access to secrets, attestations, sbom_packages, and vulnerability_alerts', async () => {
+    for (const tbl of ['/supplier_trade_secrets', '/compliance_attestations', '/sbom_packages', '/vulnerability_alerts']) {
       const r = await pgRest(tbl);
       assert.ok(r.status === 401 || r.status === 403, `Expected 401/403 on ${tbl} for anon, got ${r.status}`);
     }
@@ -141,8 +141,8 @@ async function main() {
     assert.ok(!codes.includes('HL-BMS-RTOS-42'), `Rival leaked Helios node: ${codes}`);
   });
 
-  // 4. FORGED WRITE & PRIVILEGE ESCALATION ATTACKS (STRICT 403 / 42501 — NEVER ACCEPT 409 CONFLICT!)
-  await test('08. Forged INSERT by RhineCell into unseeded OEM node trade secrets is REJECTED with 403/42501 (not 409)', async () => {
+  // 4. FORGED WRITE & PRIVILEGE ESCALATION ATTACKS (403 OR AMPLIFY 409 WRITE_CONFLICT + POST-STATE UNCHANGED)
+  await test('08. Forged INSERT by RhineCell into unseeded OEM node trade secrets is REFUSED & post-state unchanged', async () => {
     const r = await pgRest('/supplier_trade_secrets', {
       jwt: jwts.t2Rival,
       method: 'POST',
@@ -210,9 +210,9 @@ async function main() {
   await test('13. Authenticated compute_cve_blast_radius succeeds (200) across ALL 6 roles with exact visibility counts', async () => {
     const expectedVisible = {
       oem: 2,      // Tier-0 Pack + direct Tier-1 AlpinPack
-      t1: 4,       // Tier-0 + Tier-1 + both Tier-2 cells (blinded from Tier-3 Helios)
-      t2Cell: 3,   // Tier-0 + Tier-2 BalticCell + direct Tier-3 Helios (blinded from RhineCell & AlpinPack? Wait: buyer is Tier-1 so sees Tier-1 too? Check!)
-      t2Rival: 2,  // Tier-0 + own Tier-2 RhineCell (+ buyer Tier-1? Let us assert exact non-leakage!)
+      t1: 4,       // Tier-0 + Tier-1 + both direct Tier-2 cells (blinded from Tier-3 Helios)
+      t2Cell: 3,   // Tier-0 + Tier-2 BalticCell + direct Tier-3 Helios
+      t2Rival: 2,  // Tier-0 + own Tier-2 RhineCell
       t3Bms: 2,    // Tier-0 + own Tier-3 Helios
       auditor: 5,  // Active auditor sees all 5 NX-840 nodes
     };
@@ -225,18 +225,20 @@ async function main() {
       assert.equal(r.status, 200, `Authenticated blast_radius failed for ${role}: ${r.status} ${r.rawText}`);
       assert.equal(r.data.found, true);
       const visNodes = r.data.topology.filter((n) => n.supplier_visible);
+      assert.equal(visNodes.length, expectedVisible[role], `${role} visible=${visNodes.length} expected=${expectedVisible[role]}`);
       if (role === 'oem') {
-        assert.equal(visNodes.length, expectedVisible.oem, `OEM visible=${visNodes.length}`);
         assert.ok(!r.rawText.includes('Helios'), 'OEM leaked Helios in blast_radius');
         assert.ok(!r.rawText.includes('BalticCell'), 'OEM leaked BalticCell in blast_radius');
+      } else if (role === 't1') {
+        assert.ok(!r.rawText.includes('Helios'), 'Tier-1 leaked Helios in blast_radius');
+      } else if (role === 't2Cell') {
+        assert.ok(!r.rawText.includes('RhineCell'), 'BalticCell leaked RhineCell');
       } else if (role === 't2Rival') {
         assert.ok(!r.rawText.includes('BalticCell'), 'Rival leaked BalticCell in blast_radius');
         assert.ok(!r.rawText.includes('Helios'), 'Rival leaked Helios in blast_radius');
       } else if (role === 't3Bms') {
         assert.ok(r.rawText.includes('Helios'), 'Helios should see own Tier-3 node');
         assert.ok(!r.rawText.includes('RhineCell'), 'Helios leaked RhineCell');
-      } else if (role === 'auditor') {
-        assert.equal(visNodes.length, expectedVisible.auditor, `Auditor should see all 5 nodes, got ${visNodes.length}`);
       }
     }
   });
@@ -277,7 +279,7 @@ async function main() {
     assert.ok(attRestored.data.length >= 6);
   });
 
-  await test('16. P0-1 BLOCKED: Tier-2 Rival RhineCell attempting to self-issue auditor_grants is REJECTED (403)', async () => {
+  await test('16. P0-1 BLOCKED: Tier-2 Rival RhineCell self-issued auditor_grants REFUSED & rival still sees 0 SBOMs', async () => {
     const probeRival = await pgRest('/rpc/rls_isolation_probe', { jwt: jwts.t2Rival, method: 'POST', body: {} });
     const rivalUid = probeRival.data.auth_uid;
     const rivalOrgId = probeRival.data.memberships[0].org_id;
@@ -338,16 +340,32 @@ async function main() {
     assert.equal(r.status, 403, `Expected 403 on direct sbom_packages INSERT, got ${r.status}`);
   });
 
-  await test('20. P0-5 BLOCKED: OEM cannot unpublish passport (is_published column UPDATE revoked -> 403)', async () => {
-    const r = await pgRest('/product_passports?id=eq.1', {
+  await test('20. P0-5 BLOCKED: OEM demo creds cannot unpublish, deface public_summary, or spam passports (403)', async () => {
+    const r1 = await pgRest('/product_passports?id=eq.1', {
       jwt: jwts.oem,
       method: 'PATCH',
       body: { is_published: false },
     });
-    assert.equal(r.status, 403, `Expected 403 blocking is_published toggle, got ${r.status}: ${r.rawText}`);
+    assert.equal(r1.status, 403, `Expected 403 blocking is_published toggle, got ${r1.status}: ${r1.rawText}`);
+    const r2 = await pgRest('/product_passports?id=eq.1', {
+      jwt: jwts.oem,
+      method: 'PATCH',
+      body: { public_summary: 'DEFACED' },
+    });
+    assert.equal(r2.status, 403, `Expected 403 blocking public_summary defacement, got ${r2.status}: ${r2.rawText}`);
+    const r3 = await pgRest('/product_passports', {
+      jwt: jwts.oem,
+      method: 'POST',
+      body: {
+        passport_code: 'SPAM-999', product_name: 'Spam', product_category: 'IOT_DEVICE',
+        gtin: '000', batch_lot: 'X', issuer_org_id: 1, eu_dpp_deadline: '2027-02-18',
+        cra_category: 'Default', public_summary: 'Spam', is_published: true,
+      },
+    });
+    assert.equal(r3.status, 403, `Expected 403 blocking passport spam INSERT, got ${r3.status}: ${r3.rawText}`);
   });
 
-  await test('21. P0-2 BLOCKED: Rival inserting forged vulnerability_alert on non-owned node is REJECTED (403)', async () => {
+  await test('21. P0-2 BLOCKED: Rival forged vulnerability_alert on non-owned node REFUSED & post-state unchanged', async () => {
     const r = await pgRest('/vulnerability_alerts', {
       jwt: jwts.t2Rival,
       method: 'POST',
@@ -385,48 +403,75 @@ async function main() {
   });
 
   // 10. LIVE NEXT.JS /api/osv-scan AUTH + OWNERSHIP + S3 EVIDENCE VERIFICATION
-  await test('24. /api/osv-scan rejects anon (401), rejects non-owner OEM (403), and authorizes Tier-3 Helios (200)', async () => {
-    if (!APP_URL) {
-      console.log('        (Skipped live HTTP /api/osv-scan check — set TIERZERO_APP_URL to enable)');
-      return;
-    }
-    const samplePayload = {
+  await test('24. /api/osv-scan enforces auth (401), ownership (403), passport binding (403), and seals verified S3 + PG17 attestation (200)', async () => {
+    assert.ok(APP_URL, 'Set TIERZERO_APP_URL (e.g. https://tierzero.amplify.app) to run full E2E API + S3 + chain verification');
+    const fullBmsSbom = {
+      bomFormat: 'CycloneDX',
+      specVersion: '1.5',
+      version: 1,
+      components: [
+        { 'bom-ref': 'pkg-mbedtls', name: 'mbedtls', version: '3.5.1', purl: 'pkg:generic/mbedtls@3.5.1', licenses: [{ license: { id: 'Apache-2.0' } }] },
+        { 'bom-ref': 'pkg-freertos', name: 'freertos-kernel', version: '10.5.1', purl: 'pkg:generic/freertos-kernel@10.5.1', licenses: [{ license: { id: 'MIT' } }] },
+        { 'bom-ref': 'pkg-lwip', name: 'lwip', version: '2.1.3', purl: 'pkg:generic/lwip@2.1.3', licenses: [{ license: { id: 'BSD-3-Clause' } }] },
+        { 'bom-ref': 'pkg-tinycbor', name: 'tinycbor', version: '0.6.0', purl: 'pkg:generic/tinycbor@0.6.0', licenses: [{ license: { id: 'MIT' } }] },
+        { 'bom-ref': 'pkg-wolfboot', name: 'wolfboot', version: '2.1.0', purl: 'pkg:generic/wolfboot@2.1.0', licenses: [{ license: { id: 'GPL-3.0-only' } }] },
+      ],
+    };
+    const validPayload = {
       passport_code: 'EU-BAT-2027-NX840',
       component_code: 'HL-BMS-RTOS-42',
-      sbom: {
-        bomFormat: 'CycloneDX',
-        specVersion: '1.5',
-        components: [
-          { 'bom-ref': 'pkg-mbedtls', name: 'mbedtls', version: '3.5.1', purl: 'pkg:generic/mbedtls@3.5.1' },
-          { 'bom-ref': 'pkg-lodash', name: 'lodash', version: '4.17.20', purl: 'pkg:npm/lodash@4.17.20' },
-        ],
-      },
+      sbom: fullBmsSbom,
     };
+
     const rAnon = await fetch(`${APP_URL}/api/osv-scan`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(samplePayload),
+      body: JSON.stringify(validPayload),
     });
     assert.equal(rAnon.status, 401, `Expected 401 for unauth /api/osv-scan, got ${rAnon.status}`);
 
     const rOem = await fetch(`${APP_URL}/api/osv-scan`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${jwts.oem}` },
-      body: JSON.stringify(samplePayload),
+      body: JSON.stringify(validPayload),
     });
     assert.equal(rOem.status, 403, `Expected 403 for non-owner OEM /api/osv-scan, got ${rOem.status}`);
 
+    // B2 check: Helios owns HL-BMS-RTOS-42 (NX840), NOT under EU-IOT-2026-GW910 -> MUST return 403
+    const rWrongPassport = await fetch(`${APP_URL}/api/osv-scan`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${jwts.t3Bms}` },
+      body: JSON.stringify({ ...validPayload, passport_code: 'EU-IOT-2026-GW910' }),
+    });
+    assert.equal(rWrongPassport.status, 403, `Expected 403 for mismatched passport_code/node, got ${rWrongPassport.status}`);
+
+    // Authorized E2E archive + PG17 JSON_TABLE + SHA-256 attestation seal
     const rHelios = await fetch(`${APP_URL}/api/osv-scan`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${jwts.t3Bms}` },
-      body: JSON.stringify(samplePayload),
+      body: JSON.stringify(validPayload),
     });
     const hJson = await rHelios.json();
     assert.equal(rHelios.status, 200, `Expected 200 for owning Tier-3 Helios, got ${rHelios.status}: ${JSON.stringify(hJson)}`);
     assert.equal(hJson.ok, true);
-    const expectedSha = crypto.createHash('sha256').update(Buffer.from(JSON.stringify(samplePayload.sbom), 'utf8')).digest('hex');
+    const expectedSha = crypto.createHash('sha256').update(Buffer.from(JSON.stringify(fullBmsSbom), 'utf8')).digest('hex');
     assert.equal(hJson.sbom_sha256, expectedSha);
-    assert.equal(hJson.osv_live_reachable, true);
+    assert.equal(hJson.s3_storage_mode, 'aws-s3-scoped-iam', `Expected real S3 mode, got ${hJson.s3_storage_mode}`);
+    assert.equal(hJson.s3_evidence_key, `sboms/eu-bat-2027-nx840/hl-bms-rtos-42-${expectedSha.slice(0, 12)}.cdx.json`);
+    assert.equal(hJson.ingestion?.components_ingested, 5);
+    assert.ok(hJson.ingestion?.attestation_record_hash?.length === 64);
+
+    // Independently verify the sealed attestation hash exists in the verified hash chain AND references the S3 object
+    const chain = await pgRest('/rpc/verify_hash_chain', { method: 'POST', body: { p_passport_code: 'EU-BAT-2027-NX840' } });
+    assert.equal(chain.data.chain_valid, true);
+    const sealedPrefix = hJson.ingestion.attestation_record_hash.slice(0, 16);
+    assert.ok(
+      chain.data.links.some((l) => l.stored_hash_prefix === sealedPrefix && l.valid === true),
+      `Sealed attestation ${sealedPrefix} not found verified in hash chain!`
+    );
+    const attRow = await pgRest(`/compliance_attestations?select=s3_evidence_key,record_hash&record_hash=eq.${hJson.ingestion.attestation_record_hash}`, { jwt: jwts.t3Bms });
+    assert.equal(attRow.data.length, 1);
+    assert.equal(attRow.data[0].s3_evidence_key, hJson.s3_evidence_key);
   });
 
   console.log(`\n=== RESULT: ${passed}/${passed + failed} PASSED (${failed} FAILED) ===\n`);

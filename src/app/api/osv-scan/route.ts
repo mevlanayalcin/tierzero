@@ -7,6 +7,11 @@ const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_COMPONENTS = 50;
 const MAX_DETAIL_LOOKUPS = 10;
+const RATE_WINDOW_MS = 5 * 60 * 1000;
+const RATE_MAX_REQ = 15;
+
+// Per-instance memory throttle protecting S3 & OSV upstream against public demo credential bursts
+const userScanWindow = new Map<string, number[]>();
 
 interface CdxComponent {
   name?: string;
@@ -28,7 +33,7 @@ export interface OsvVulnFinding {
 }
 
 // Verified NVD CVE reference records for embedded C/C++ packages where OSV generic PURL indexing is sparse.
-// Explicitly tagged as demo reference fixtures; actively_exploited is never fabricated from severity alone.
+// Explicitly tagged as demo fixtures; CVE-2024-28960 is marked actively_exploited strictly as a synthetic CRA Art. 14 demo scenario.
 const KNOWN_EMBEDDED_ADVISORIES: Record<string, Omit<OsvVulnFinding, 'affected_purl' | 'source'>> = {
   'openssl@3.0.7': {
     cve_id: 'CVE-2023-0286',
@@ -47,7 +52,7 @@ const KNOWN_EMBEDDED_ADVISORIES: Record<string, Omit<OsvVulnFinding, 'affected_p
     cvss_score: 8.2,
     actively_exploited: true,
     summary:
-      'PSA Crypto API mishandles shared memory across untrusted protection domains in Mbed TLS < 3.6.0, risking integrity/confidentiality loss in isolated partitions (CISA-ADP CVSS 3.1: 8.2 High; CRA Art. 14 demo scenario).',
+      'PSA Crypto API mishandles shared memory across untrusted protection domains in Mbed TLS < 3.6.0 (CISA-ADP CVSS 3.1: 8.2 High; synthetic EU CRA Art. 14 demo scenario).',
     fixed_version: '3.6.0',
   },
   'libcoap@4.3.4': {
@@ -68,17 +73,25 @@ function parseSeverity(osvVuln: Record<string, unknown>): {
 } {
   const dbSpec = osvVuln.database_specific as Record<string, unknown> | undefined;
   const rawSev = String(dbSpec?.severity || '').toUpperCase();
-  const numScore =
-    typeof dbSpec?.cvss_score === 'number'
-      ? dbSpec.cvss_score
-      : null;
+  const numScore = typeof dbSpec?.cvss_score === 'number' ? dbSpec.cvss_score : null;
 
   if (rawSev === 'CRITICAL') return { severity: 'CRITICAL', score: numScore ?? 9.0 };
   if (rawSev === 'HIGH') return { severity: 'HIGH', score: numScore ?? 7.5 };
   if (rawSev === 'MODERATE' || rawSev === 'MEDIUM') return { severity: 'MEDIUM', score: numScore ?? 5.5 };
   if (rawSev === 'LOW') return { severity: 'LOW', score: numScore ?? 3.1 };
-  // Never inflate unknown severity into HIGH/CRITICAL
   return { severity: 'MEDIUM', score: numScore ?? 5.0 };
+}
+
+function checkRateLimit(uid: string): boolean {
+  const now = Date.now();
+  const prev = (userScanWindow.get(uid) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+  if (prev.length >= RATE_MAX_REQ) {
+    userScanWindow.set(uid, prev);
+    return false;
+  }
+  prev.push(now);
+  userScanWindow.set(uid, prev);
+  return true;
 }
 
 interface ProbeMembership {
@@ -88,13 +101,11 @@ interface ProbeMembership {
 
 export async function POST(request: Request) {
   try {
-    // 1. Enforce raw byte size limit BEFORE JSON parsing
     const clHeader = request.headers.get('content-length');
     if (clHeader && Number(clHeader) > MAX_BODY_BYTES) {
       return NextResponse.json({ error: 'Request exceeds 512 KB limit.' }, { status: 413 });
     }
 
-    // 2. Authenticate caller JWT against Amplify Gen 3 PostgREST before any external/S3 work
     const authz = request.headers.get('authorization');
     if (!authz?.startsWith('Bearer ')) {
       return NextResponse.json({ error: 'Unauthorized: Bearer JWT required.' }, { status: 401 });
@@ -109,6 +120,7 @@ export async function POST(request: Request) {
       passport_code?: string;
       component_code?: string;
       sbom?: { components?: CdxComponent[] };
+      ingest?: boolean;
     };
     try {
       body = JSON.parse(rawBodyText);
@@ -119,18 +131,12 @@ export async function POST(request: Request) {
     const passportCode = (body.passport_code || '').trim();
     const componentCode = (body.component_code || '').trim();
     if (!SAFE_ID.test(passportCode) || !SAFE_ID.test(componentCode)) {
-      return NextResponse.json(
-        { error: 'Invalid passport_code or component_code format.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Invalid passport_code or component_code format.' }, { status: 400 });
     }
 
     const sbom = body?.sbom;
     if (!sbom || !Array.isArray(sbom.components) || sbom.components.length === 0) {
-      return NextResponse.json(
-        { error: 'CycloneDX SBOM must contain a non-empty components array.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'CycloneDX SBOM must contain a non-empty components array.' }, { status: 400 });
     }
     if (sbom.components.length > MAX_COMPONENTS) {
       return NextResponse.json(
@@ -139,11 +145,11 @@ export async function POST(request: Request) {
       );
     }
 
-    const authSignal = AbortSignal.timeout(4000);
+    // 1. Authenticate caller JWT against Amplify Gen 3 PostgREST
     const probeRes = await fetch(`${BACKEND_URL}/rest/rpc/rls_isolation_probe`, {
       method: 'POST',
       cache: 'no-store',
-      signal: authSignal,
+      signal: AbortSignal.timeout(4000),
       headers: {
         apikey: BACKEND_KEY,
         authorization: authz,
@@ -157,6 +163,7 @@ export async function POST(request: Request) {
     }
     const probe = (await probeRes.json()) as {
       pg_current_user?: string;
+      auth_uid?: string;
       memberships?: ProbeMembership[];
     };
     const memberships = Array.isArray(probe.memberships) ? probe.memberships : [];
@@ -164,38 +171,62 @@ export async function POST(request: Request) {
       .filter((m) => m.role_code === 'admin' || m.role_code === 'compliance' || m.role_code === 'engineer')
       .map((m) => m.org_id);
 
-    if (probe.pg_current_user !== 'authenticated' || allowedOrgIds.length === 0) {
+    if (probe.pg_current_user !== 'authenticated' || !probe.auth_uid || allowedOrgIds.length === 0) {
       return NextResponse.json(
-        { error: 'Forbidden: caller lacks admin/compliance organization membership.' },
+        { error: 'Forbidden: caller lacks supplier write membership.' },
         { status: 403 }
       );
     }
 
-    // 3. Verify caller owns the referenced BOM component node via caller-scoped PostgREST
-    const nodeRes = await fetch(
-      `${BACKEND_URL}/rest/bom_nodes?select=id,passport_id,supplier_org_id,component_code&component_code=eq.${encodeURIComponent(componentCode)}&limit=1`,
-      {
-        cache: 'no-store',
-        signal: AbortSignal.timeout(4000),
-        headers: {
-          apikey: BACKEND_KEY,
-          authorization: authz,
-        },
-      }
-    ).catch(() => null);
+    if (!checkRateLimit(probe.auth_uid)) {
+      return NextResponse.json(
+        { error: 'Rate limit exceeded: max 15 SBOM scans per 5 minutes.' },
+        { status: 429 }
+      );
+    }
+
+    // 2. Verify caller owns the BOM node AND that the node belongs to the declared passport_code (closes B2)
+    const [nodeRes, ppRes] = await Promise.all([
+      fetch(
+        `${BACKEND_URL}/rest/bom_nodes?select=id,passport_id,supplier_org_id,component_code&component_code=eq.${encodeURIComponent(componentCode)}&limit=5`,
+        {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(4000),
+          headers: { apikey: BACKEND_KEY, authorization: authz },
+        }
+      ).catch(() => null),
+      fetch(
+        `${BACKEND_URL}/rest/product_passports?select=id,passport_code&passport_code=eq.${encodeURIComponent(passportCode)}&limit=1`,
+        {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(4000),
+          headers: { apikey: BACKEND_KEY, authorization: authz },
+        }
+      ).catch(() => null),
+    ]);
+
+    const passports = ppRes?.ok
+      ? ((await ppRes.json()) as Array<{ id: number; passport_code: string }>)
+      : [];
+    const targetPassport = passports[0];
+    if (!targetPassport) {
+      return NextResponse.json({ error: 'Forbidden: passport_code not found or inaccessible.' }, { status: 403 });
+    }
 
     const nodes = nodeRes?.ok
       ? ((await nodeRes.json()) as Array<{ id: number; passport_id: number; supplier_org_id: number }>)
       : [];
-    const ownedNode = nodes.find((n) => allowedOrgIds.includes(n.supplier_org_id));
+    const ownedNode = nodes.find(
+      (n) => n.passport_id === targetPassport.id && allowedOrgIds.includes(n.supplier_org_id)
+    );
     if (!ownedNode) {
       return NextResponse.json(
-        { error: 'Forbidden: caller does not own target BOM component node.' },
+        { error: 'Forbidden: caller does not own target BOM component node for this passport.' },
         { status: 403 }
       );
     }
 
-    // 4. Canonical UTF-8 bytes & exact SHA-256 shared by both S3 object and SQL attestation
+    // 3. Deterministic canonical UTF-8 bytes & exact SHA-256 shared across S3 object and SQL attestation
     const rawJson = JSON.stringify(sbom);
     const rawBytes = Buffer.from(rawJson, 'utf8');
     const sha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
@@ -203,11 +234,10 @@ export async function POST(request: Request) {
     let s3EvidenceKey: string | null = null;
     let s3StorageMode: 'aws-s3-scoped-iam' | 'local-hash-only' = 'local-hash-only';
 
-    // First-party AWS Amplify Gen 3 passwordless scoped-IAM S3 integration when connected
     if (process.env.BUCKET_NAME && process.env.BUCKET_REGION) {
       try {
         const s3 = new S3Client({ region: process.env.BUCKET_REGION });
-        const key = `sboms/${passportCode.toLowerCase()}/${componentCode.toLowerCase()}-${sha256.slice(0, 12)}.cdx.json`;
+        const key = `sboms/${targetPassport.passport_code.toLowerCase()}/${componentCode.toLowerCase()}-${sha256.slice(0, 12)}.cdx.json`;
         await s3.send(
           new PutObjectCommand({
             Bucket: process.env.BUCKET_NAME,
@@ -215,7 +245,7 @@ export async function POST(request: Request) {
             Body: rawBytes,
             ContentType: 'application/vnd.cyclonedx+json',
             Metadata: {
-              'passport-code': passportCode,
+              'passport-code': targetPassport.passport_code,
               'component-code': componentCode,
               'sbom-sha256': sha256,
             },
@@ -224,10 +254,52 @@ export async function POST(request: Request) {
         s3EvidenceKey = key;
         s3StorageMode = 'aws-s3-scoped-iam';
       } catch (s3Err) {
-        console.warn('[osv-scan] S3 upload skipped:', s3Err);
+        return NextResponse.json(
+          { error: `S3 evidence archive failed: ${s3Err instanceof Error ? s3Err.message : 'unknown error'}` },
+          { status: 502 }
+        );
       }
     }
 
+    // 4. Server-owned SQL attestation seal: invoke ingest_cyclonedx_sbom with caller JWT and verified S3 key + SHA-256
+    let ingestion: {
+      components_ingested: number;
+      stale_packages_pruned: number;
+      attestation_record_hash: string;
+    } | null = null;
+
+    if (body.ingest !== false) {
+      const ingestRes = await fetch(`${BACKEND_URL}/rest/rpc/ingest_cyclonedx_sbom`, {
+        method: 'POST',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(6000),
+        headers: {
+          apikey: BACKEND_KEY,
+          authorization: authz,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          p_bom_node_id: ownedNode.id,
+          p_sbom: sbom,
+          p_s3_key: s3EvidenceKey,
+          p_expected_sha256: sha256,
+        }),
+      });
+      const ingestData = await ingestRes.json().catch(() => ({}));
+      if (!ingestRes.ok || !ingestData?.ok) {
+        return NextResponse.json(
+          { error: ingestData?.message || 'PostgreSQL SBOM ingestion & attestation sealing failed.' },
+          { status: ingestRes.status >= 400 ? ingestRes.status : 500 }
+        );
+      }
+      ingestion = {
+        components_ingested: Number(ingestData.components_ingested ?? 0),
+        stale_packages_pruned: Number(ingestData.stale_packages_pruned ?? 0),
+        attestation_record_hash: String(ingestData.attestation_record_hash || ''),
+      };
+    }
+
+    // 5. Bounded OSV.dev scan under a single 8s end-to-end deadline
     const components = sbom.components;
     const queryEntries = components
       .map((c, idx) => ({ comp: c, idx }))
@@ -239,7 +311,6 @@ export async function POST(request: Request) {
     let osvLiveReachable = false;
     let detailLookupsTruncated = false;
 
-    // 5. Bounded OSV.dev scan under a single 8s end-to-end deadline
     const scanDeadline = AbortSignal.timeout(8000);
     try {
       if (queries.length > 0) {
@@ -307,7 +378,6 @@ export async function POST(request: Request) {
       osvLiveReachable = false;
     }
 
-    // Supplement embedded C/C++ packages with verified NVD reference advisories
     for (const comp of components) {
       const key = `${(comp.name || '').toLowerCase()}@${(comp.version || '').toLowerCase()}`;
       const matched = KNOWN_EMBEDDED_ADVISORIES[key];
@@ -325,12 +395,14 @@ export async function POST(request: Request) {
       ok: true,
       bom_node_id: ownedNode.id,
       passport_id: ownedNode.passport_id,
+      passport_code: targetPassport.passport_code,
       sbom_sha256: sha256,
       components_scanned: components.length,
       osv_live_reachable: osvLiveReachable,
       detail_lookups_truncated: detailLookupsTruncated,
       s3_storage_mode: s3StorageMode,
       s3_evidence_key: s3EvidenceKey,
+      ingestion,
       findings,
     });
   } catch (err) {

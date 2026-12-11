@@ -80,6 +80,9 @@ jobs:
             if has_function_privilege('anon', 'private.my_org_ids()', 'EXECUTE') then
               raise exception 'ACL leak: anon can execute private.my_org_ids()';
             end if;
+            if has_table_privilege('anon', 'public.vulnerability_alerts', 'SELECT') then
+              raise exception 'ACL leak: anon still has direct SELECT on vulnerability_alerts';
+            end if;
             if has_table_privilege('authenticated', 'public.bom_nodes', 'INSERT') then
               raise exception 'ACL leak: authenticated can directly INSERT into bom_nodes';
             end if;
@@ -129,7 +132,7 @@ jobs:
               v_res := public.ingest_cyclonedx_sbom(
                 2,
                 '{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"bom-ref":"p1","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1","licenses":[{"license":{"id":"Apache-2.0"}}]},{"bom-ref":"p1-dup","name":"mbedtls","version":"3.5.1","purl":"pkg:generic/mbedtls@3.5.1"}]}'::jsonb,
-                'sboms/ci-dpp-1/cella-test.cdx.json',
+                'sboms/ci-dpp-1/cella-aaaaaaaaaaaa.cdx.json',
                 repeat('a', 64)
               );
               if (v_res->>'components_ingested')::int <> 1 or (v_res->>'sbom_sha256') <> repeat('a', 64) then

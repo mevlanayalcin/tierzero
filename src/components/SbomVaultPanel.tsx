@@ -79,7 +79,7 @@ export function SbomVaultPanel({
 
   const activeGrant = passportId
     ? auditorGrants.find((g) => g.passport_id === passportId)
-    : auditorGrants[0];
+    : undefined;
   const isExpired = Boolean(activeGrant && nowMs > 0 && new Date(activeGrant.expires_at).getTime() <= nowMs);
   const isGrantActive = Boolean(activeGrant && !activeGrant.revoked_at && !isExpired);
   const grantStatusLabel = !activeGrant
